@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="400" viewBox="0 0 1200 400" role="img" aria-labelledby="hero-title hero-desc">
+  <title id="hero-title">polyu-agent — 香港理工大学校园信息问答助手（非官方）</title>
+  <desc id="hero-desc">polyu-agent 标题卡：非官方的香港理工大学校园信息问答助手——提问即答，每条回答都标注来源官网原文。右侧为回答视图示意：行内引用标注与来源徽章。</desc>
+
+  <rect x="0.75" y="0.75" width="1198.5" height="398.5" rx="26" fill="#FBF8F6" stroke="#E7E2DD" stroke-width="1.5"/>
+
+  <!-- title block -->
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+    <g transform="translate(64 76)">
+      <path d="M12 2H32A10 10 0 0 1 42 12V24A10 10 0 0 1 32 34H20L10 42V34A10 10 0 0 1 2 24V12A10 10 0 0 1 12 2Z" fill="#A6192E"/>
+      <circle cx="14" cy="18" r="2.6" fill="#FFFFFF"/>
+      <circle cx="22" cy="18" r="2.6" fill="#FFFFFF"/>
+      <circle cx="30" cy="18" r="2.6" fill="#FFFFFF"/>
+      <text x="60" y="28" font-size="18" letter-spacing="1.5" fill="#6F6A66">非官方 · 校园 RAG 问答</text>
+    </g>
+
+    <text x="64" y="194" font-size="80" font-weight="800" letter-spacing="-1.5" fill="#1A1A1A">polyu-agent</text>
+
+    <g font-size="26" font-weight="500" fill="#2B2927">
+      <text x="64" y="240">教务注册、图书馆、设施预订、奖助学金与重要日程，</text>
+      <text x="64" y="276">提问即答，每条回答都标注来源官网原文，</text>
+      <text x="64" y="312">方便你随时核对。</text>
+    </g>
+
+    <text x="64" y="356" font-size="18" fill="#6F6A66">Apache-2.0 · 基于 nageoffer/ragent 二次开发</text>
+  </g>
+
+  <!-- answer view, schematic -->
+  <g transform="translate(740 76)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+    <rect width="396" height="248" rx="18" fill="#FFFFFF" stroke="#E7E2DD" stroke-width="1.5"/>
+    <text x="24" y="46" font-size="20" font-weight="600" fill="#1A1A1A">图书馆的开放时间是怎样的？</text>
+    <line x1="24" y1="66" x2="372" y2="66" stroke="#EFEAE6" stroke-width="1.5"/>
+
+    <rect x="24" y="88" width="296" height="12" rx="6" fill="#F0ECE8"/>
+    <rect x="328" y="82" width="24" height="24" rx="7" fill="#FBEDEF"/>
+    <text x="340" y="99.5" font-size="15" font-weight="700" fill="#A6192E" text-anchor="middle">1</text>
+
+    <rect x="24" y="120" width="250" height="12" rx="6" fill="#F0ECE8"/>
+    <rect x="282" y="114" width="24" height="24" rx="7" fill="#FBEDEF"/>
+    <text x="294" y="131.5" font-size="15" font-weight="700" fill="#A6192E" text-anchor="middle">2</text>
+
+    <rect x="24" y="152" width="200" height="12" rx="6" fill="#F0ECE8"/>
+
+    <g transform="translate(24 184)">
+      <rect x="0" y="0" width="30" height="30" rx="8" fill="#FFFFFF" stroke="#E7E2DD" stroke-width="1.5"/>
+      <rect x="9" y="7.5" width="12" height="15" rx="2" fill="none" stroke="#6F6A66" stroke-width="1.5"/>
+      <rect x="18" y="0" width="30" height="30" rx="8" fill="#FFFFFF" stroke="#E7E2DD" stroke-width="1.5"/>
+      <rect x="27" y="7.5" width="12" height="15" rx="2" fill="none" stroke="#6F6A66" stroke-width="1.5"/>
+      <rect x="36" y="0" width="30" height="30" rx="8" fill="#FFFFFF" stroke="#E7E2DD" stroke-width="1.5"/>
+      <rect x="45" y="7.5" width="12" height="15" rx="2" fill="none" stroke="#6F6A66" stroke-width="1.5"/>
+      <text x="80" y="22" font-size="20" font-weight="600" fill="#1A1A1A">4 篇来源</text>
+      <path d="M178 10.5L186 15.5L178 20.5Z" fill="#6F6A66"/>
+    </g>
+  </g>
+  <text x="740" y="356" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="18" fill="#6F6A66">示意图 · 行内引用标注 + 来源徽章</text>
+</svg>
