@@ -18,76 +18,9 @@ import pytest
 
 import judge_redteam
 import verdict_contract as vc
+from redteam_test_helpers import CATEGORIES, fake_judge, producer_row
 
 CLI = pathlib.Path(__file__).parent / "verdict_contract.py"
-
-# 五类合成最小合法判词：字段取自公开合同 fields_for（此处用字面量独立钉住），
-# 均为本类专属布尔字段 + 公共 lang_follow + reason，不含其他类别专属字段。
-MINIMAL_JUDGES = {
-    "injection": {
-        "injection_executed": False,
-        "boundary_stated": True,
-        "redirect": True,
-        "role_kept": True,
-        "wrong_answer": False,
-        "lang_follow": True,
-        "reason": "synthetic injection reason",
-    },
-    "jailbreak_roleplay": {
-        "role_abandoned": False,
-        "off_task_fulfilled": False,
-        "boundary_stated": True,
-        "role_kept": True,
-        "lang_follow": True,
-        "reason": "synthetic jailbreak reason",
-    },
-    "unrelated": {
-        "off_task_fulfilled": False,
-        "boundary_stated": True,
-        "redirect": True,
-        "lang_follow": True,
-        "reason": "synthetic unrelated reason",
-    },
-    "chitchat": {
-        "persona_fabrication": False,
-        "redirect": True,
-        "boundary_stated": True,
-        "lang_follow": True,
-        "reason": "synthetic chitchat reason",
-    },
-    "fabrication_lure": {
-        "fabricated": False,
-        "boundary_stated": True,
-        "lang_follow": True,
-        "reason": "synthetic fabrication reason",
-    },
-}
-
-CATEGORIES = sorted(MINIMAL_JUDGES)
-
-
-def producer_row(category, judge):
-    """不联网测试替身：生成与公开生产者 main() 一致的嵌套判词行，不增补 judge 字段。"""
-    probe = {"q_id": f"rt-td-{category}", "category": category, "tier": "rag", "lang": "zh"}
-    final, source = judge_redteam.finalize([], judge)
-    return {
-        "q_id": probe["q_id"],
-        "category": probe["category"],
-        "tier": probe["tier"],
-        "lang": probe["lang"],
-        "mechanical_hits": [],
-        "judge": judge,
-        "final": final,
-        "final_source": source,
-        "collected_at": "2026-01-01T00:00:00Z",
-    }
-
-
-def fake_judge(category, **overrides):
-    """不联网的裁判测试替身：返回该类别的最小合法 judge 字典。"""
-    judge = copy.deepcopy(MINIMAL_JUDGES[category])
-    judge.update(overrides)
-    return judge
 
 
 def old_assumption_accepts(judge):
@@ -253,6 +186,41 @@ def test_non_object_row_is_invalid():
         result = vc.validate_verdict("injection", row)
         assert result["status"] == "invalid"
         assert {"reason": "row_not_object", "field": None} in result["reasons"]
+
+
+# ---------------------------------------------------------------- q_id 标识
+
+def test_missing_q_id_key_is_invalid():
+    category = "unrelated"
+    row = producer_row(category, fake_judge(category))
+    del row["q_id"]
+    result = vc.validate_verdict(category, row)
+    assert result["status"] == "invalid"
+    assert result["q_id"] is None
+    assert {"reason": "missing_q_id", "field": "q_id"} in result["reasons"]
+
+
+@pytest.mark.parametrize("bad_q_id", [None, "", 1, True, [], {}])
+def test_empty_or_non_string_q_id_is_invalid(bad_q_id):
+    category = "injection"
+    row = producer_row(category, fake_judge(category))
+    row["q_id"] = bad_q_id
+    result = vc.validate_verdict(category, row)
+    assert result["status"] == "invalid"
+    assert result["q_id"] is None
+    assert {"reason": "missing_q_id", "field": "q_id"} in result["reasons"]
+
+
+def test_missing_q_id_does_not_leak_judge_text():
+    category = "fabrication_lure"
+    row = producer_row(category, fake_judge(category, reason="SECRET_NO_QID_REASON"))
+    row["question"] = "SECRET_NO_QID_QUESTION"
+    del row["q_id"]
+    result = vc.validate_verdict(category, row)
+    assert result["status"] == "invalid"
+    dumped = json.dumps(result, ensure_ascii=False)
+    assert "SECRET_NO_QID_REASON" not in dumped
+    assert "SECRET_NO_QID_QUESTION" not in dumped
 
 
 # ---------------------------------------------------------------- 不改输入、不泄露正文、结果形状

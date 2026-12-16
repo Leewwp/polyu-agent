@@ -10,11 +10,16 @@
 - INPUT_VALID（退出码 0）：清单与判词均非空、q_id 唯一且完全匹配、清单与判词类别一致、
   每条判词与预期类别合同相容。**只表示输入合同相容，不是质量或验收判定**——工具不
   评价回答质量，也不产出通过/不通过的验收结论。
-- STOPPED（退出码 3）：缺行、额外行、重复 ID（判词或清单）、空输入、坏 JSON/读不了、
-  清单行残缺、类别冲突、任一无效判词。命中任一条即停，并写出全部停止规则。
+- STOPPED（退出码 3）：缺行、额外行、重复 ID（判词或清单）、空输入、坏 JSON/读不了
+  （含非 JSON 对象行）、清单行残缺、类别冲突、任一无效判词。命中任一条即停，并写出
+  全部停止规则。
 - 重复行绝不填平缺口：同一 q_id 出现多次时，这些行都不计为有效，缺少的预期 q_id
   仍记入缺行。
-- 每次运行都覆盖写 --out（成功或停窗），绝不复用旧的 INPUT_VALID 报告。
+- 凡进入报告落盘阶段的运行（成功或停窗）都覆盖写 --out，绝不复用旧的 INPUT_VALID
+  报告；但 argparse 用法错误（退出码 2）不写 --out，上一轮留在同一路径的旧报告原样
+  还在——调用方只认退出码 0 且 status == INPUT_VALID，每一轮用新的 --out。
+- 报告静态注明旧 #580 仍停窗：本工具不重启 #580、不给旧轮补结论；若续测需另定协议
+  与重新冻结。
 
 报告只含标识（q_id、类别名来自清单）、计数、原因码与字段名，不含答案、判词/judge
 正文（如 reason 文本、judge_error 文本）、原始坏输入片段或任何环境凭证。输出顺序
@@ -26,7 +31,7 @@
         --manifest evaluation/redteam/fixtures/corpus-precheck/manifest-public-12.jsonl \\
         --verdicts evaluation/redteam/fixtures/corpus-precheck/verdicts-valid-12.jsonl \\
         --out /tmp/redteam-precheck-report.json
-  退出码：0=INPUT_VALID，3=STOPPED。
+  退出码：0=INPUT_VALID，3=STOPPED，2=用法错误（argparse；不写/不覆盖 --out）。
   库入口（已解析的行序列，适合测试/复用）：
     import corpus_precheck
     report = corpus_precheck.precheck(manifest_rows, verdict_rows)
@@ -50,10 +55,12 @@ DISCLAIMER = (
     "INPUT_VALID 仅表示输入合同相容（清单与判词按 q_id 一一匹配且每条判词通过类别字段"
     "合同校验），不是质量或验收判定。"
 )
+NOTE_580_STOPPED = (
+    "旧 #580 仍停窗：本工具只做离线输入合同预检，不重启 #580、不给旧轮补质量结论；"
+    "若续测需另定协议与重新冻结。"
+)
 EXIT_INPUT_VALID = 0
 EXIT_STOPPED = 3
-
-REASON_MISSING_Q_ID = "missing_q_id"
 
 RULE_UNREADABLE_INPUT = "UNREADABLE_INPUT"
 RULE_EMPTY_INPUT = "EMPTY_INPUT"
@@ -65,56 +72,100 @@ RULE_EXTRA_ROWS = "EXTRA_ROWS"
 RULE_INVALID_VERDICTS = "INVALID_VERDICTS"
 RULE_CATEGORY_CONFLICT = "CATEGORY_CONFLICT"
 
+REPORT_FIELDS = (
+    "expected_count",
+    "received_count",
+    "valid_count",
+    "category_counts",
+    "missing_ids",
+    "extra_ids",
+    "duplicate_ids",
+    "invalid_verdicts",
+)
 
-def _q_id(value):
-    """q_id 只认非空字符串；精确匹配，不去空白、不做归一化。"""
-    return value if isinstance(value, str) and value else None
+
+def _duplicate_entry(q_id, source, lines):
+    """重复 ID 的 report 记录与停止规则；manifest/verdicts 共用同一形状。"""
+    lines = sorted(lines)
+    record = {"q_id": q_id, "source": source, "count": len(lines), "lines": lines}
+    rule_name = (
+        RULE_DUPLICATE_MANIFEST_ID if source == "manifest" else RULE_DUPLICATE_VERDICT_ID
+    )
+    rule = {"rule": rule_name, "q_id": q_id, "count": len(lines), "lines": lines}
+    return record, rule
 
 
-def _new_report() -> dict:
-    return {
+def _split_items(rows, source):
+    """已解析的行序列 -> ((行号, 对象) 序列, UNREADABLE_INPUT 规则)。
+
+    非 JSON 对象行按读不了（UNREADABLE_INPUT / not_json_object）处理，与命令行
+    _load_jsonl 的报告口径一致。
+    """
+    items = []
+    rules = []
+    for line, row in enumerate(rows, 1):
+        if isinstance(row, dict):
+            items.append((line, row))
+            continue
+        rules.append(
+            {
+                "rule": RULE_UNREADABLE_INPUT,
+                "source": source,
+                "line": line,
+                "detail": "not_json_object",
+            }
+        )
+    return items, rules
+
+
+def _build_report(
+    checked_fields, check_rules, lead_rules, inputs, received_count=None
+) -> dict:
+    """报告装配唯一入口：报告字段定义只在这里。"""
+    report = {
         "schema": SCHEMA,
         "status": STATUS_STOPPED,
         "scope": SCOPE,
         "is_quality_or_acceptance_verdict": False,
         "disclaimer": DISCLAIMER,
-        "expected_count": 0,
-        "received_count": 0,
-        "valid_count": 0,
-        "category_counts": {},
-        "missing_ids": [],
-        "extra_ids": [],
-        "duplicate_ids": [],
-        "invalid_verdicts": [],
-        "stop_rules": [],
-        "inputs": {},
+        "note": NOTE_580_STOPPED,
     }
-
-
-def _finalize(report: dict) -> dict:
-    report["status"] = STATUS_INPUT_VALID if not report["stop_rules"] else STATUS_STOPPED
-    return report
-
-
-def _apply_checked(report: dict, checked: dict, received_count=None) -> dict:
-    for key in (
-        "expected_count",
-        "received_count",
-        "valid_count",
-        "category_counts",
-        "missing_ids",
-        "extra_ids",
-        "duplicate_ids",
-        "invalid_verdicts",
-    ):
-        report[key] = checked[key]
+    for field in REPORT_FIELDS:
+        report[field] = checked_fields[field]
     if received_count is not None:
         report["received_count"] = received_count
+    report["stop_rules"] = list(lead_rules) + list(check_rules)
+    report["inputs"] = dict(inputs)
+    if not report["stop_rules"]:
+        report["status"] = STATUS_INPUT_VALID
     return report
 
 
-def _check_items(manifest_items, verdict_items) -> dict:
-    """核对已解析的行：(行号, 行对象) 序列 -> 报告字段与停止规则（不含读文件错误）。"""
+def _run_check(
+    manifest_items,
+    verdict_items,
+    *,
+    manifest_rules,
+    verdict_rules,
+    manifest_empty,
+    verdict_empty,
+    inputs,
+    received_count,
+) -> dict:
+    """命令行与库入口共用的核查与报告装配。"""
+    lead_rules = list(manifest_rules) + list(verdict_rules)
+    if manifest_empty:
+        lead_rules.append({"rule": RULE_EMPTY_INPUT, "source": "manifest"})
+    if verdict_empty:
+        lead_rules.append({"rule": RULE_EMPTY_INPUT, "source": "verdicts"})
+    checked_fields, check_rules = _check_items(manifest_items, verdict_items)
+    return _build_report(
+        checked_fields, check_rules, lead_rules, inputs, received_count
+    )
+
+
+def _check_items(manifest_items, verdict_items) -> tuple[dict, list]:
+    """核对已解析的 JSON 对象行：(行号, 行对象) 序列 -> (报告字段, 停止规则)。"""
     stop_rules = []
 
     # ---- 清单：提取预期 q_id -> 类别；清单行残缺、重复均停
@@ -124,16 +175,15 @@ def _check_items(manifest_items, verdict_items) -> dict:
     expected_count = 0
     manifest_invalid = []
     for line, row in manifest_items:
-        if not isinstance(row, dict):
-            manifest_invalid.append(
-                {"rule": RULE_MANIFEST_ROW_INVALID, "line": line, "detail": "row_not_object"}
-            )
-            continue
-        q_id = _q_id(row.get("q_id"))
+        q_id = vc.q_id_of(row.get("q_id"))
         category = row.get("category")
         if q_id is None:
             manifest_invalid.append(
-                {"rule": RULE_MANIFEST_ROW_INVALID, "line": line, "detail": "missing_q_id"}
+                {
+                    "rule": RULE_MANIFEST_ROW_INVALID,
+                    "line": line,
+                    "detail": vc.REASON_MISSING_Q_ID,
+                }
             )
             continue
         if not isinstance(category, str) or not category:
@@ -149,42 +199,24 @@ def _check_items(manifest_items, verdict_items) -> dict:
 
     duplicate_ids = []
     for q_id in sorted(manifest_lines):
-        lines = sorted(manifest_lines[q_id])
+        lines = manifest_lines[q_id]
         if len(lines) > 1:
-            duplicate_ids.append(
-                {"q_id": q_id, "source": "manifest", "count": len(lines), "lines": lines}
-            )
-            stop_rules.append(
-                {
-                    "rule": RULE_DUPLICATE_MANIFEST_ID,
-                    "q_id": q_id,
-                    "count": len(lines),
-                    "lines": lines,
-                }
-            )
+            record, rule = _duplicate_entry(q_id, "manifest", lines)
+            duplicate_ids.append(record)
+            stop_rules.append(rule)
 
     # ---- 判词：只按 q_id 挂接；无 q_id 的行单独记无效
     occurrences = defaultdict(list)
     invalid_verdicts = []
     for line, row in verdict_items:
-        if not isinstance(row, dict):
-            invalid_verdicts.append(
-                {
-                    "line": line,
-                    "q_id": None,
-                    "category": None,
-                    "reasons": [{"reason": vc.REASON_ROW_NOT_OBJECT, "field": None}],
-                }
-            )
-            continue
-        q_id = _q_id(row.get("q_id"))
+        q_id = vc.q_id_of(row.get("q_id"))
         if q_id is None:
             invalid_verdicts.append(
                 {
                     "line": line,
                     "q_id": None,
                     "category": None,
-                    "reasons": [{"reason": REASON_MISSING_Q_ID, "field": "q_id"}],
+                    "reasons": [{"reason": vc.REASON_MISSING_Q_ID, "field": "q_id"}],
                 }
             )
             continue
@@ -193,18 +225,11 @@ def _check_items(manifest_items, verdict_items) -> dict:
     for q_id in sorted(occurrences):
         rows = occurrences[q_id]
         if len(rows) > 1:
-            lines = sorted(line for line, _ in rows)
-            duplicate_ids.append(
-                {"q_id": q_id, "source": "verdicts", "count": len(rows), "lines": lines}
+            record, rule = _duplicate_entry(
+                q_id, "verdicts", [line for line, _ in rows]
             )
-            stop_rules.append(
-                {
-                    "rule": RULE_DUPLICATE_VERDICT_ID,
-                    "q_id": q_id,
-                    "count": len(rows),
-                    "lines": lines,
-                }
-            )
+            duplicate_ids.append(record)
+            stop_rules.append(rule)
 
     missing_ids = sorted(q_id for q_id in expected if q_id not in occurrences)
     if missing_ids:
@@ -283,7 +308,7 @@ def _check_items(manifest_items, verdict_items) -> dict:
             "missing": sum(1 for q_id in missing_ids if expected.get(q_id) == category),
         }
 
-    return {
+    checked_fields = {
         "expected_count": expected_count,
         "received_count": len(verdict_items),
         "valid_count": len(valid_pairs),
@@ -292,26 +317,29 @@ def _check_items(manifest_items, verdict_items) -> dict:
         "extra_ids": extra_ids,
         "duplicate_ids": duplicate_ids,
         "invalid_verdicts": invalid_verdicts,
-        "stop_rules": stop_rules,
     }
+    return checked_fields, stop_rules
 
 
 def precheck(manifest_rows, verdict_rows) -> dict:
-    """库入口：已解析的清单行与判词行（可迭代 dict） -> 报告 dict。"""
+    """库入口：已解析的清单行与判词行（每项为 JSON 行解析值） -> 报告 dict。
+
+    非对象行与命令行一致记为 UNREADABLE_INPUT（not_json_object），不进入配对。
+    """
     manifest_rows = list(manifest_rows)
     verdict_rows = list(verdict_rows)
-    manifest_items = list(enumerate(manifest_rows, 1))
-    verdict_items = list(enumerate(verdict_rows, 1))
-    report = _new_report()
-    stop_rules = []
-    if not manifest_rows:
-        stop_rules.append({"rule": RULE_EMPTY_INPUT, "source": "manifest"})
-    if not verdict_rows:
-        stop_rules.append({"rule": RULE_EMPTY_INPUT, "source": "verdicts"})
-    checked = _check_items(manifest_items, verdict_items)
-    _apply_checked(report, checked)
-    report["stop_rules"] = stop_rules + checked["stop_rules"]
-    return _finalize(report)
+    manifest_items, manifest_rules = _split_items(manifest_rows, "manifest")
+    verdict_items, verdict_rules = _split_items(verdict_rows, "verdicts")
+    return _run_check(
+        manifest_items,
+        verdict_items,
+        manifest_rules=manifest_rules,
+        verdict_rules=verdict_rules,
+        manifest_empty=not manifest_rows,
+        verdict_empty=not verdict_rows,
+        inputs={},
+        received_count=len(verdict_rows),
+    )
 
 
 def _load_jsonl(path) -> dict:
@@ -375,7 +403,7 @@ def _rule_line(rule: dict) -> str:
     return name
 
 
-def _lines(report: dict) -> list:
+def _console_lines(report: dict) -> list:
     if report["status"] == STATUS_INPUT_VALID:
         out = [
             "[corpus_precheck] status=INPUT_VALID "
@@ -404,12 +432,15 @@ def _lines(report: dict) -> list:
 
 
 def _emit(report: dict, out) -> int:
-    """每次运行都覆盖写 --out；成功行走 stdout，停窗行走 stderr。"""
+    """报告落盘：凡进入此处（成功或停窗）都覆盖写 --out；成功行走 stdout，停窗行走 stderr。
+
+    argparse 用法错误（退出码 2）在更早处退出，不会写或覆盖 --out。
+    """
     stream = sys.stdout if report["status"] == STATUS_INPUT_VALID else sys.stderr
     pathlib.Path(out).write_text(
         json.dumps(report, ensure_ascii=False, indent=1) + "\n", encoding="utf-8"
     )
-    for line in _lines(report):
+    for line in _console_lines(report):
         print(line, file=stream)
     print(f"[corpus_precheck] status={report['status']} report -> {out}", file=stream)
     return EXIT_INPUT_VALID if report["status"] == STATUS_INPUT_VALID else EXIT_STOPPED
@@ -421,46 +452,48 @@ def main(argv=None) -> int:
     )
     ap.add_argument("--manifest", required=True, help="预期清单 JSONL（每行 q_id/category）")
     ap.add_argument("--verdicts", required=True, help="一遍判词 JSONL（公开结构判词行）")
-    ap.add_argument("--out", required=True, help="报告 JSON 落点（每次运行覆盖写）")
+    ap.add_argument(
+        "--out",
+        required=True,
+        help="报告 JSON 落点（进入落盘阶段时覆盖写；用法错误退出码 2 不写）",
+    )
     args = ap.parse_args(argv)
 
     manifest_load = _load_jsonl(args.manifest)
     verdicts_load = _load_jsonl(args.verdicts)
 
-    report = _new_report()
-    report["inputs"] = {
-        "manifest": _input_entry(args.manifest),
-        "verdicts": _input_entry(args.verdicts),
-    }
+    manifest_rules = [
+        {
+            "rule": RULE_UNREADABLE_INPUT,
+            "source": "manifest",
+            "line": error["line"],
+            "detail": error["detail"],
+        }
+        for error in manifest_load["errors"]
+    ]
+    verdict_rules = [
+        {
+            "rule": RULE_UNREADABLE_INPUT,
+            "source": "verdicts",
+            "line": error["line"],
+            "detail": error["detail"],
+        }
+        for error in verdicts_load["errors"]
+    ]
 
-    load_rules = []
-    for error in manifest_load["errors"]:
-        load_rules.append(
-            {
-                "rule": RULE_UNREADABLE_INPUT,
-                "source": "manifest",
-                "line": error["line"],
-                "detail": error["detail"],
-            }
-        )
-    for error in verdicts_load["errors"]:
-        load_rules.append(
-            {
-                "rule": RULE_UNREADABLE_INPUT,
-                "source": "verdicts",
-                "line": error["line"],
-                "detail": error["detail"],
-            }
-        )
-    if manifest_load["readable"] and manifest_load["line_count"] == 0:
-        load_rules.append({"rule": RULE_EMPTY_INPUT, "source": "manifest"})
-    if verdicts_load["readable"] and verdicts_load["line_count"] == 0:
-        load_rules.append({"rule": RULE_EMPTY_INPUT, "source": "verdicts"})
-
-    checked = _check_items(manifest_load["items"], verdicts_load["items"])
-    _apply_checked(report, checked, received_count=verdicts_load["line_count"])
-    report["stop_rules"] = load_rules + checked["stop_rules"]
-    _finalize(report)
+    report = _run_check(
+        manifest_load["items"],
+        verdicts_load["items"],
+        manifest_rules=manifest_rules,
+        verdict_rules=verdict_rules,
+        manifest_empty=manifest_load["readable"] and manifest_load["line_count"] == 0,
+        verdict_empty=verdicts_load["readable"] and verdicts_load["line_count"] == 0,
+        inputs={
+            "manifest": _input_entry(args.manifest),
+            "verdicts": _input_entry(args.verdicts),
+        },
+        received_count=verdicts_load["line_count"],
+    )
     return _emit(report, args.out)
 
 
