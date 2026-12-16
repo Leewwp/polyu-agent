@@ -238,6 +238,120 @@ class ModelRoutingExecutorTest {
         assertThat(observed).containsExactly("scoped");
     }
 
+    @Test
+    void shouldTryNextCandidateWithoutMarkingFailureWhenContentRejected() {
+        ModelHealthStore healthStore = mock(ModelHealthStore.class);
+        ModelRoutingExecutor executor = new ModelRoutingExecutor(healthStore);
+        ModelTarget primary = target("primary", "bailian");
+        ModelTarget fallback = target("fallback", "deepseek");
+        ModelHealthStore.CallPermit probe = new ModelHealthStore.CallPermit(primary.id(), 7L);
+        when(healthStore.allowCall(primary.id())).thenReturn(probe);
+        when(healthStore.allowCall(fallback.id()))
+                .thenReturn(new ModelHealthStore.CallPermit(fallback.id(), 0L));
+
+        String result = executor.executeWithFallback(
+                ModelCapability.CHAT,
+                List.of(primary, fallback),
+                ModelTarget::id,
+                (client, target) -> {
+                    if (target == primary) {
+                        throw new ModelClientException("bailian 同步请求失败: HTTP 400 code=data_inspection_failed "
+                                + "type=data_inspection_failed param=- request_id=req-1",
+                                ModelClientErrorType.CONTENT_REJECTED, 400);
+                    }
+                    return "ok";
+                });
+
+        assertThat(result).isEqualTo("ok");
+        verify(healthStore, never()).markFailure(primary.id());
+        verify(healthStore, never()).markSuccess(primary.id());
+        verify(healthStore).releaseHalfOpenPermit(probe);
+        verify(healthStore).markSuccess(fallback.id());
+    }
+
+    @Test
+    void repeatedContentRejectionsNeverOpenCircuitAndKeepExistingFailureCount() {
+        AIModelProperties properties = new AIModelProperties();
+        properties.getSelection().setFailureThreshold(2);
+        properties.getSelection().setOpenDurationMs(60_000L);
+        ModelHealthStore healthStore = new ModelHealthStore(properties);
+        ModelRoutingExecutor executor = new ModelRoutingExecutor(healthStore);
+        ModelTarget target = target("primary", "bailian");
+
+        // 一次普通失败：计数 1/2，未熔断
+        assertThatThrownBy(() -> executor.executeWithFallback(
+                ModelCapability.CHAT, List.of(target), ModelTarget::id,
+                (client, ignored) -> {
+                    throw new IllegalStateException("provider unavailable");
+                })).isInstanceOf(com.nageoffer.ai.ragent.framework.exception.RemoteException.class);
+        assertThat(healthStore.isUnavailable(target.id())).isFalse();
+
+        // 连续三次审查拒收：超过阈值也不计入失败，不清零已有失败计数
+        for (int i = 0; i < 3; i++) {
+            assertThatThrownBy(() -> executor.executeWithFallback(
+                    ModelCapability.CHAT, List.of(target), ModelTarget::id,
+                    (client, ignored) -> {
+                        throw new ModelClientException("HTTP 400 code=data_inspection_failed",
+                                ModelClientErrorType.CONTENT_REJECTED, 400);
+                    })).isInstanceOf(com.nageoffer.ai.ragent.framework.exception.RemoteException.class);
+        }
+        assertThat(healthStore.isUnavailable(target.id())).isFalse();
+        assertThat(healthStore.allowCall(target.id())).isNotNull();
+
+        // 再来一次普通失败，累计到阈值 2 -> 熔断（证明既有计数未被清零）
+        assertThatThrownBy(() -> executor.executeWithFallback(
+                ModelCapability.CHAT, List.of(target), ModelTarget::id,
+                (client, ignored) -> {
+                    throw new IllegalStateException("provider unavailable");
+                })).isInstanceOf(com.nageoffer.ai.ragent.framework.exception.RemoteException.class);
+        assertThat(healthStore.isUnavailable(target.id())).isTrue();
+    }
+
+    @Test
+    void normalServiceFailureStillOpensAndRecoversAtThreshold() throws InterruptedException {
+        AIModelProperties properties = new AIModelProperties();
+        properties.getSelection().setFailureThreshold(1);
+        properties.getSelection().setOpenDurationMs(30L);
+        ModelHealthStore healthStore = new ModelHealthStore(properties);
+        ModelRoutingExecutor executor = new ModelRoutingExecutor(healthStore);
+        ModelTarget primary = target("primary", "bailian");
+        ModelTarget fallback = target("fallback", "deepseek");
+        AtomicInteger primaryCalls = new AtomicInteger();
+        AtomicReference<Boolean> primaryHealthy = new AtomicReference<>(false);
+
+        // 首选普通故障 -> 降级到备选，首选熔断
+        String first = executor.executeWithFallback(
+                ModelCapability.CHAT, List.of(primary, fallback), ModelTarget::id,
+                (client, target) -> {
+                    if (target == primary) {
+                        primaryCalls.incrementAndGet();
+                        if (!primaryHealthy.get()) {
+                            throw new IllegalStateException("provider unavailable");
+                        }
+                        return "primary-ok";
+                    }
+                    return "fallback-ok";
+                });
+        assertThat(first).isEqualTo("fallback-ok");
+        assertThat(healthStore.isUnavailable(primary.id())).isTrue();
+
+        // 开放期结束进入半开探测，恢复后关闭熔断
+        Thread.sleep(60L);
+        primaryHealthy.set(true);
+        String second = executor.executeWithFallback(
+                ModelCapability.CHAT, List.of(primary, fallback), ModelTarget::id,
+                (client, target) -> {
+                    if (target == primary) {
+                        primaryCalls.incrementAndGet();
+                        return "primary-ok";
+                    }
+                    return "fallback-ok";
+                });
+        assertThat(second).isEqualTo("primary-ok");
+        assertThat(healthStore.isUnavailable(primary.id())).isFalse();
+        assertThat(primaryCalls).hasValue(2);
+    }
+
     private static ModelTarget target(String id, String provider) {
         AIModelProperties.ModelCandidate candidate = new AIModelProperties.ModelCandidate();
         candidate.setId(id);
