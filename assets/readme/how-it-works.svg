@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="480" viewBox="0 0 1200 480" role="img" aria-labelledby="flow-title flow-desc">
+  <title id="flow-title">How an answer is produced</title>
+  <desc id="flow-desc">Two lanes. Content lane: public official pages pass per-host admission rules into a domain-partitioned knowledge base; NetID/SSO and internal content never enters. Question lane: a question is routed by the intent tree, retrieved through pgvector and Elasticsearch, and answered with citations, or refused when there is no evidence.</desc>
+
+  <rect x="0.75" y="0.75" width="1198.5" height="478.5" rx="26" fill="#FBF8F6" stroke="#E7E2DD" stroke-width="1.5"/>
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+
+    <!-- lane A: what may become an answer -->
+    <text x="56" y="46" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" letter-spacing="1.5" fill="#6F6A66">WHAT MAY BECOME AN ANSWER</text>
+
+    <g transform="translate(56 62)">
+      <rect width="236" height="132" rx="16" fill="#FFFFFF" stroke="#E7E2DD" stroke-width="1.5"/>
+      <text x="18" y="42" font-size="21" font-weight="700" fill="#1A1A1A">Official pages</text>
+      <text x="18" y="72" font-size="18" fill="#6F6A66">polyu.edu.hk and</text>
+      <text x="18" y="94" font-size="18" fill="#6F6A66">department sites</text>
+    </g>
+
+    <g transform="translate(340 62)">
+      <rect width="236" height="132" rx="16" fill="#FFFFFF" stroke="#E7E2DD" stroke-width="1.5"/>
+      <text x="18" y="42" font-size="21" font-weight="700" fill="#1A1A1A">Admission rules</text>
+      <text x="18" y="72" font-size="18" fill="#6F6A66">robots.txt, access</text>
+      <text x="18" y="94" font-size="18" fill="#6F6A66">attributes, terms</text>
+    </g>
+
+    <g transform="translate(624 62)">
+      <rect width="236" height="132" rx="16" fill="#FFFFFF" stroke="#E7E2DD" stroke-width="1.5"/>
+      <text x="18" y="42" font-size="21" font-weight="700" fill="#1A1A1A">Knowledge base</text>
+      <text x="18" y="72" font-size="18" fill="#6F6A66">parsed, chunked,</text>
+      <text x="18" y="94" font-size="18" fill="#6F6A66">split by domain</text>
+    </g>
+
+    <line x1="300" y1="128" x2="326" y2="128" stroke="#B9B2AC" stroke-width="2"/>
+    <path d="M326 122L334 128L326 134Z" fill="#B9B2AC"/>
+    <line x1="584" y1="128" x2="610" y2="128" stroke="#B9B2AC" stroke-width="2"/>
+    <path d="M610 122L618 128L610 134Z" fill="#B9B2AC"/>
+
+    <!-- what the admission rules reject -->
+    <line x1="458" y1="194" x2="458" y2="214" stroke="#A6192E" stroke-width="2"/>
+    <rect x="340" y="214" width="360" height="38" rx="19" fill="#FBEDEF"/>
+    <path d="M359 227L369 237M369 227L359 237" stroke="#A6192E" stroke-width="2" stroke-linecap="round"/>
+    <text x="384" y="239" font-size="18" font-weight="500" fill="#A6192E">NetID / SSO / internal → never enters</text>
+
+    <!-- knowledge base feeds retrieval -->
+    <circle cx="742" cy="202" r="3.5" fill="#B9B2AC"/>
+    <line x1="742" y1="202" x2="742" y2="294" stroke="#B9B2AC" stroke-width="2"/>
+    <path d="M736 292L742 300L748 292Z" fill="#B9B2AC"/>
+
+    <!-- lane B: how a question becomes an answer -->
+    <text x="56" y="292" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" letter-spacing="1.5" fill="#6F6A66">HOW A QUESTION BECOMES AN ANSWER</text>
+
+    <g transform="translate(56 308)">
+      <rect width="236" height="132" rx="16" fill="#FFFFFF" stroke="#E7E2DD" stroke-width="1.5"/>
+      <text x="18" y="42" font-size="21" font-weight="700" fill="#1A1A1A">Question</text>
+      <text x="18" y="72" font-size="18" fill="#6F6A66">Chinese or English</text>
+    </g>
+
+    <g transform="translate(340 308)">
+      <rect width="236" height="132" rx="16" fill="#FFFFFF" stroke="#E7E2DD" stroke-width="1.5"/>
+      <text x="18" y="42" font-size="21" font-weight="700" fill="#1A1A1A">Intent tree</text>
+      <text x="18" y="72" font-size="18" fill="#6F6A66">picks the domain</text>
+    </g>
+
+    <g transform="translate(624 308)">
+      <rect width="236" height="132" rx="16" fill="#FFFFFF" stroke="#E7E2DD" stroke-width="1.5"/>
+      <text x="18" y="42" font-size="21" font-weight="700" fill="#1A1A1A">Hybrid retrieval</text>
+      <text x="18" y="72" font-size="18" fill="#6F6A66">pgvector +</text>
+      <text x="18" y="94" font-size="18" fill="#6F6A66">Elasticsearch (IK)</text>
+    </g>
+
+    <g transform="translate(908 308)">
+      <rect width="236" height="132" rx="16" fill="#FFFFFF" stroke="#E7E2DD" stroke-width="1.5"/>
+      <text x="18" y="42" font-size="21" font-weight="700" fill="#1A1A1A">Cited answer</text>
+      <text x="18" y="72" font-size="18" fill="#6F6A66">inline markers,</text>
+      <text x="18" y="94" font-size="18" fill="#6F6A66">sources panel</text>
+      <text x="18" y="116" font-size="18" font-weight="500" fill="#A6192E">no evidence → refuse</text>
+      <rect x="194" y="18" width="24" height="24" rx="7" fill="#FBEDEF"/>
+      <text x="206" y="35.5" font-size="15" font-weight="700" fill="#A6192E" text-anchor="middle">1</text>
+    </g>
+
+    <line x1="300" y1="374" x2="326" y2="374" stroke="#B9B2AC" stroke-width="2"/>
+    <path d="M326 368L334 374L326 380Z" fill="#B9B2AC"/>
+    <line x1="584" y1="374" x2="610" y2="374" stroke="#B9B2AC" stroke-width="2"/>
+    <path d="M610 368L618 374L610 380Z" fill="#B9B2AC"/>
+    <line x1="868" y1="374" x2="894" y2="374" stroke="#B9B2AC" stroke-width="2"/>
+    <path d="M894 368L902 374L894 380Z" fill="#B9B2AC"/>
+  </g>
+</svg>
