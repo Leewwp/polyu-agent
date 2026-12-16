@@ -79,4 +79,25 @@ class UpstreamErrorTest {
         assertThat(error.requestId()).hasSizeLessThanOrEqualTo(128);
         assertThat(error.toString()).doesNotContain(ECHOED).doesNotContain("\n").doesNotContain("\r");
     }
+
+    @Test
+    void shouldRecognizeOnlyConfirmedBailianContentRejectionCodes() {
+        assertThat(UpstreamError.parse(400,
+                "{\"error\":{\"code\":\"data_inspection_failed\",\"type\":\"data_inspection_failed\",\"message\":\"x\"}}",
+                null).errorType()).isEqualTo(ModelClientErrorType.CONTENT_REJECTED);
+        assertThat(UpstreamError.parse(400,
+                "{\"code\":\"DataInspectionFailed\",\"message\":\"x\",\"request_id\":\"req-2\"}", null).errorType())
+                .isEqualTo(ModelClientErrorType.CONTENT_REJECTED);
+    }
+
+    @Test
+    void shouldNotClassifyUnknownBadRequestByMessageText() {
+        UpstreamError error = UpstreamError.parse(400,
+                "{\"error\":{\"code\":\"invalid_parameter_error\",\"type\":\"invalid_request_error\","
+                        + "\"message\":\"data_inspection_failed DataInspectionFailed\"}}",
+                null);
+
+        assertThat(error.errorType()).isEqualTo(ModelClientErrorType.CLIENT_ERROR);
+        assertThat(error.errorType()).isNotEqualTo(ModelClientErrorType.CONTENT_REJECTED);
+    }
 }

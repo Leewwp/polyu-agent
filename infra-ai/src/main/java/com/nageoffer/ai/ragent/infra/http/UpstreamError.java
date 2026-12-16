@@ -25,6 +25,7 @@ import okhttp3.ResponseBody;
 import org.jspecify.annotations.NonNull;
 
 import java.io.IOException;
+import java.util.Set;
 
 /**
  * 上游 HTTP 错误摘要，兼容 OpenAI 风格的 {"error":{...}} 与百炼原生接口的顶层 code
@@ -38,6 +39,11 @@ public record UpstreamError(int status, String code, String type, String param, 
      * 单个展示字段的长度上限
      */
     private static final int MAX_FIELD_CHARS = 128;
+
+    /**
+     * 百炼内容审查拒收：兼容模式与原生接口写法不同，只认已证实的这两个错误码
+     */
+    private static final Set<String> CONTENT_REJECTED_CODES = Set.of("data_inspection_failed", "DataInspectionFailed");
 
     public static UpstreamError read(Response response) throws IOException {
         ResponseBody body = response.body();
@@ -54,7 +60,9 @@ public record UpstreamError(int status, String code, String type, String param, 
     }
 
     public ModelClientErrorType errorType() {
-        return ModelClientErrorType.fromHttpStatus(status);
+        return code != null && CONTENT_REJECTED_CODES.contains(code)
+                ? ModelClientErrorType.CONTENT_REJECTED
+                : ModelClientErrorType.fromHttpStatus(status);
     }
 
     @Override
