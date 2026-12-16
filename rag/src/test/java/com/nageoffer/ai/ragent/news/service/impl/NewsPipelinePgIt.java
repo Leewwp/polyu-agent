@@ -230,8 +230,7 @@ class NewsPipelinePgIt {
                     mock(com.nageoffer.ai.ragent.news.fetch.NewsHttpFetchClient.class),
                     new com.nageoffer.ai.ragent.core.parser.HtmlDocumentParser(),
                     mock(NewsLlmBudgetService.class),
-                    new com.nageoffer.ai.ragent.rag.core.prompt.PromptTemplateLoader(
-                            new org.springframework.core.io.DefaultResourceLoader()),
+                    new com.nageoffer.ai.ragent.rag.core.prompt.PromptTemplateLoader(),
                     new com.fasterxml.jackson.databind.ObjectMapper(), properties, () -> new Date(clockRef.get()));
             List<NewsItemDO> pending = itemMapper.selectList(
                     com.baomidou.mybatisplus.core.toolkit.Wrappers.lambdaQuery(NewsItemDO.class)

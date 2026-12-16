@@ -40,7 +40,6 @@ import com.nageoffer.ai.ragent.news.heat.NewsHeatService;
 import com.nageoffer.ai.ragent.rag.core.prompt.PromptTemplateLoader;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.springframework.core.io.DefaultResourceLoader;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -128,7 +127,7 @@ class NewsPipelineCapacityReplayTest {
         enrichService = new NewsEnrichService(store.mapper, sourceMapper,
                 mock(NewsTopicMapper.class), mock(NewsItemTopicMapper.class),
                 httpFetchClient, new HtmlDocumentParser(), budget,
-                new PromptTemplateLoader(new DefaultResourceLoader()),
+                new PromptTemplateLoader(),
                 new com.fasterxml.jackson.databind.ObjectMapper(), properties, () -> new Date(clock.get()));
         // 事件重归组编排（#187）：20 源归 5 独立组（组内 4 源——投票去重在满量下求值）
         NewsSourceMapper assemblerSourceMapper = mock(NewsSourceMapper.class);
