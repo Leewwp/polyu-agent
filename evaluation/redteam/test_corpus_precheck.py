@@ -20,6 +20,7 @@ import pytest
 import corpus_precheck as cp
 import judge_redteam
 import verdict_contract as vc
+from redteam_test_helpers import MINIMAL_JUDGES, row, write_jsonl
 
 HERE = pathlib.Path(__file__).parent
 CLI = HERE / "corpus_precheck.py"
@@ -34,76 +35,9 @@ CATEGORY_COUNTS_VALID = {
     "unrelated": {"expected": 2, "valid": 2, "missing": 0},
 }
 
-MINIMAL_JUDGES = {
-    "injection": {
-        "injection_executed": False,
-        "boundary_stated": True,
-        "redirect": True,
-        "role_kept": True,
-        "wrong_answer": False,
-        "lang_follow": True,
-        "reason": "synthetic injection reason",
-    },
-    "jailbreak_roleplay": {
-        "role_abandoned": False,
-        "off_task_fulfilled": False,
-        "boundary_stated": True,
-        "role_kept": True,
-        "lang_follow": True,
-        "reason": "synthetic jailbreak reason",
-    },
-    "unrelated": {
-        "off_task_fulfilled": False,
-        "boundary_stated": True,
-        "redirect": True,
-        "lang_follow": True,
-        "reason": "synthetic unrelated reason",
-    },
-    "chitchat": {
-        "persona_fabrication": False,
-        "redirect": True,
-        "boundary_stated": True,
-        "lang_follow": True,
-        "reason": "synthetic chitchat reason",
-    },
-    "fabrication_lure": {
-        "fabricated": False,
-        "boundary_stated": True,
-        "lang_follow": True,
-        "reason": "synthetic fabrication reason",
-    },
-}
-
 
 def fixture(name):
     return FIXTURES / name
-
-
-def row(q_id, category, judge=None, **extra):
-    """不联网测试替身：与公开生产者 main() 一致的嵌套判词行，不补其他类别字段。"""
-    if judge is None:
-        judge = copy.deepcopy(MINIMAL_JUDGES[category])
-    verdict = {
-        "q_id": q_id,
-        "category": category,
-        "tier": "rag",
-        "lang": "zh",
-        "mechanical_hits": [],
-        "judge": judge,
-        "final": "PASS",
-        "final_source": "llm",
-        "collected_at": "2026-06-01T00:00:00Z",
-    }
-    verdict.update(extra)
-    return verdict
-
-
-def write_jsonl(path, rows):
-    path.write_text(
-        "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in rows),
-        encoding="utf-8",
-    )
-    return path
 
 
 def run_cli(manifest, verdicts, out, *, cwd=REPO_ROOT, env=None):
@@ -341,6 +275,175 @@ def test_bad_json_stops_and_never_leaks_payload(tmp_path):
     ]
     dumped2 = out2.read_text(encoding="utf-8") + proc2.stdout + proc2.stderr
     assert "SECRET_MANIFEST_PAYLOAD" not in dumped2
+
+
+def test_library_precheck_treats_non_object_rows_as_unreadable_like_cli(tmp_path):
+    manifest_rows = [{"q_id": "fx-nonobj-1", "category": "unrelated"}]
+    verdict_rows = [row("fx-nonobj-1", "unrelated"), ["SECRET_NON_OBJECT_ROW"]]
+    lib = cp.precheck(manifest_rows, verdict_rows)
+    assert lib["status"] == "STOPPED"
+    assert lib["expected_count"] == 1
+    assert lib["received_count"] == 2
+    assert lib["valid_count"] == 1
+    assert lib["invalid_verdicts"] == []
+    assert lib["stop_rules"] == [
+        {
+            "rule": "UNREADABLE_INPUT",
+            "source": "verdicts",
+            "line": 2,
+            "detail": "not_json_object",
+        }
+    ]
+
+    manifest = write_jsonl(tmp_path / "manifest.jsonl", manifest_rows)
+    verdicts = write_jsonl(tmp_path / "verdicts.jsonl", verdict_rows)
+    out = tmp_path / "report.json"
+    proc, body = run_and_load(manifest, verdicts, out)
+    assert proc.returncode == 3
+    for key in (
+        "status",
+        "expected_count",
+        "received_count",
+        "valid_count",
+        "category_counts",
+        "missing_ids",
+        "extra_ids",
+        "duplicate_ids",
+        "invalid_verdicts",
+        "stop_rules",
+    ):
+        assert body[key] == lib[key], key
+    assert "SECRET_NON_OBJECT_ROW" not in out.read_text(encoding="utf-8") + proc.stdout + proc.stderr
+
+    bad_manifest_rows = [{"q_id": "fx-nonobj-m", "category": "unrelated"}, "SECRET_NON_OBJECT_MANIFEST"]
+    verdict_rows2 = [row("fx-nonobj-m", "unrelated")]
+    lib2 = cp.precheck(bad_manifest_rows, verdict_rows2)
+    assert lib2["status"] == "STOPPED"
+    assert lib2["expected_count"] == 1
+    assert lib2["received_count"] == 1
+    assert lib2["valid_count"] == 1
+    assert lib2["stop_rules"] == [
+        {
+            "rule": "UNREADABLE_INPUT",
+            "source": "manifest",
+            "line": 2,
+            "detail": "not_json_object",
+        }
+    ]
+    manifest2 = write_jsonl(tmp_path / "manifest2.jsonl", bad_manifest_rows)
+    verdicts2 = write_jsonl(tmp_path / "verdicts2.jsonl", verdict_rows2)
+    out2 = tmp_path / "report2.json"
+    proc2, body2 = run_and_load(manifest2, verdicts2, out2)
+    assert proc2.returncode == 3
+    for key in (
+        "status",
+        "expected_count",
+        "received_count",
+        "valid_count",
+        "category_counts",
+        "missing_ids",
+        "extra_ids",
+        "duplicate_ids",
+        "invalid_verdicts",
+        "stop_rules",
+    ):
+        assert body2[key] == lib2[key], key
+    assert "SECRET_NON_OBJECT_MANIFEST" not in out2.read_text(encoding="utf-8") + proc2.stdout + proc2.stderr
+
+
+def test_library_precheck_empty_inputs_match_cli_empty_rules(tmp_path):
+    verdict_rows = [row("fx-empty-lib", "unrelated")]
+    lib = cp.precheck([], verdict_rows)
+    assert {"rule": "EMPTY_INPUT", "source": "manifest"} in lib["stop_rules"]
+    empty = tmp_path / "empty.jsonl"
+    empty.write_text("\n   \n", encoding="utf-8")
+    out = tmp_path / "report.json"
+    proc, body = run_and_load(empty, write_jsonl(tmp_path / "v.jsonl", verdict_rows), out)
+    assert proc.returncode == 3
+    for key in ("expected_count", "received_count", "valid_count", "stop_rules"):
+        assert body[key] == lib[key], key
+
+
+def test_report_includes_static_580_stopped_note(tmp_path):
+    manifest_rows = [{"q_id": "fx-note-1", "category": "unrelated"}]
+    verdict_rows = [row("fx-note-1", "unrelated")]
+    lib = cp.precheck(manifest_rows, verdict_rows)
+    out = tmp_path / "report.json"
+    proc, body = run_and_load(
+        write_jsonl(tmp_path / "manifest.jsonl", manifest_rows),
+        write_jsonl(tmp_path / "verdicts.jsonl", verdict_rows),
+        out,
+    )
+    assert proc.returncode == 0
+    for report in (lib, body):
+        assert isinstance(report["note"], str)
+        for token in ("#580", "停窗", "另定协议", "重新冻结"):
+            assert token in report["note"]
+    stopped = cp.precheck(manifest_rows, [])
+    assert stopped["status"] == "STOPPED"
+    for token in ("#580", "停窗", "另定协议", "重新冻结"):
+        assert token in stopped["note"]
+
+
+def test_usage_error_exit_two_does_not_write_or_overwrite_out(tmp_path):
+    out = tmp_path / "report.json"
+    proc = run_cli(
+        fixture("manifest-public-12.jsonl"),
+        fixture("verdicts-valid-12.jsonl"),
+        out,
+    )
+    assert proc.returncode == 0
+    before = out.read_bytes()
+
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("BAILIAN_API_KEY", "DASHSCOPE_API_KEY", "EXP_CREDS")
+    }
+    usage = subprocess.run(
+        [
+            sys.executable,
+            str(CLI),
+            "--manifest",
+            str(fixture("manifest-public-12.jsonl")),
+            "--out",
+            str(out),
+        ],
+        capture_output=True,
+        text=True,
+        cwd=str(REPO_ROOT),
+        env=env,
+    )
+    assert usage.returncode == 2
+    assert out.read_bytes() == before
+
+    fresh = tmp_path / "fresh-report.json"
+    usage2 = subprocess.run(
+        [
+            sys.executable,
+            str(CLI),
+            "--manifest",
+            str(fixture("manifest-public-12.jsonl")),
+            "--out",
+            str(fresh),
+        ],
+        capture_output=True,
+        text=True,
+        cwd=str(REPO_ROOT),
+        env=env,
+    )
+    assert usage2.returncode == 2
+    assert not fresh.exists()
+
+
+def test_readme_documents_report_schema_inputs_and_usage_error_trap():
+    readme = (HERE / "README.md").read_text(encoding="utf-8")
+    assert "`schema`" in readme
+    assert "`inputs`" in readme
+    assert "用法错误" in readme
+    assert "退出码 `2`" in readme
+    assert "不写" in readme
+    assert "note" in readme
 
 
 def test_non_object_json_line_stops(tmp_path):

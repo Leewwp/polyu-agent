@@ -32,6 +32,7 @@ STATUS_INVALID = "invalid"
 
 REASON_UNKNOWN_CATEGORY = "unknown_category"
 REASON_ROW_NOT_OBJECT = "row_not_object"
+REASON_MISSING_Q_ID = "missing_q_id"
 REASON_CATEGORY_MISMATCH = "category_mismatch"
 REASON_JUDGE_MISSING = "judge_missing"
 REASON_JUDGE_NOT_OBJECT = "judge_not_object"
@@ -51,12 +52,9 @@ def _issue(reason: str, field):
     return {"reason": reason, "field": field}
 
 
-def _q_id(verdict):
-    if isinstance(verdict, dict):
-        q_id = verdict.get("q_id")
-        if isinstance(q_id, str) and q_id:
-            return q_id
-    return None
+def q_id_of(value):
+    """q_id 只认非空字符串；精确匹配，不去空白、不做归一化。"""
+    return value if isinstance(value, str) and value else None
 
 
 def _contract_fields(expected_category):
@@ -77,8 +75,9 @@ def validate_verdict(expected_category, verdict) -> dict:
     {"reason", "field"}。status == "compatible" 仅表示输入合同相容，
     不表示判词通过验收门。
     """
+    q_id = q_id_of(verdict.get("q_id")) if isinstance(verdict, dict) else None
     result = {
-        "q_id": _q_id(verdict),
+        "q_id": q_id,
         "category": expected_category if isinstance(expected_category, str) else None,
         "status": STATUS_INVALID,
         "reasons": [],
@@ -94,6 +93,8 @@ def validate_verdict(expected_category, verdict) -> dict:
         return result
 
     reasons = result["reasons"]
+    if q_id is None:
+        reasons.append(_issue(REASON_MISSING_Q_ID, "q_id"))
     if verdict.get("category") != expected_category:
         reasons.append(_issue(REASON_CATEGORY_MISMATCH, "category"))
 
