@@ -21,6 +21,7 @@ import com.nageoffer.ai.ragent.framework.errorcode.BaseErrorCode;
 import com.nageoffer.ai.ragent.framework.cancellation.TaskCancellation;
 import com.nageoffer.ai.ragent.framework.exception.RemoteException;
 import com.nageoffer.ai.ragent.infra.enums.ModelCapability;
+import com.nageoffer.ai.ragent.infra.http.ModelClientException;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
@@ -86,6 +87,13 @@ public class ModelRoutingExecutor {
                     throw budget;
                 }
                 last = e;
+                if (ModelClientException.isContentRejected(e)) {
+                    // 审查拒收由请求内容触发，说明供应商在线；计入熔断会让一类输入拖垮整个候选
+                    healthStore.releaseHalfOpenPermit(permit);
+                    log.warn("{} 内容被拒绝，切换下一个候选。modelId={}, provider={}, cause={}",
+                            label, target.id(), target.candidate().getProvider(), e.getMessage());
+                    continue;
+                }
                 healthStore.markFailure(target.id());
                 log.warn("{} model failed, fallback to next. modelId={}, provider={}", label, target.id(), target.candidate().getProvider(), e);
             }

@@ -24,6 +24,7 @@ import com.nageoffer.ai.ragent.framework.exception.RemoteException;
 import com.nageoffer.ai.ragent.framework.trace.RagTraceNode;
 import com.nageoffer.ai.ragent.infra.enums.ModelCapability;
 import com.nageoffer.ai.ragent.infra.enums.Tier;
+import com.nageoffer.ai.ragent.infra.http.ModelClientException;
 import com.nageoffer.ai.ragent.infra.model.ModelHealthStore;
 import com.nageoffer.ai.ragent.infra.model.ModelRoutingExecutor;
 import com.nageoffer.ai.ragent.infra.model.ModelSelector;
@@ -137,6 +138,14 @@ public class RoutingLLMService implements LLMService {
             try {
                 handle = client.streamChat(request, bridge, target);
             } catch (Exception e) {
+                if (ModelClientException.isContentRejected(e)) {
+                    // 审查拒收不计入熔断，口径同 ModelRoutingExecutor
+                    healthStore.releaseHalfOpenPermit(permit);
+                    lastError = e;
+                    log.warn("{} 内容被拒绝，切换下一个模型。modelId：{}，provider：{}，原因：{}",
+                            label, target.id(), target.candidate().getProvider(), e.getMessage());
+                    continue;
+                }
                 healthStore.markFailure(target.id());
                 lastError = e;
                 log.warn("{} 流式请求启动失败，切换下一个模型。modelId：{}，provider：{}",
@@ -159,7 +168,16 @@ public class RoutingLLMService implements LLMService {
                 return handle;
             }
 
-            // 失败处理
+            // 失败处理：审查拒收不计入熔断，口径同 ModelRoutingExecutor
+            if (result.getType() == ProbeStreamBridge.ProbeResult.Type.ERROR
+                    && ModelClientException.isContentRejected(result.getError())) {
+                healthStore.releaseHalfOpenPermit(permit);
+                handle.cancel();
+                lastError = result.getError();
+                log.warn("{} 内容被拒绝，切换下一个模型。modelId：{}，provider：{}，原因：{}",
+                        label, target.id(), target.candidate().getProvider(), result.getError().getMessage());
+                continue;
+            }
             healthStore.markFailure(target.id());
             handle.cancel();
 

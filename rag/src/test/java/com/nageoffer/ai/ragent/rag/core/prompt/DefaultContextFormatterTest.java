@@ -22,7 +22,6 @@ import com.nageoffer.ai.ragent.rag.config.RAGConfigProperties;
 import com.nageoffer.ai.ragent.rag.core.intent.IntentNode;
 import com.nageoffer.ai.ragent.rag.core.intent.NodeScore;
 import org.junit.jupiter.api.Test;
-import org.springframework.core.io.DefaultResourceLoader;
 
 import java.time.LocalDate;
 import java.util.List;
@@ -57,7 +56,7 @@ class DefaultContextFormatterTest {
         RAGConfigProperties props = new RAGConfigProperties();
         props.setAsofEnabled(asofEnabled);
         return new DefaultContextFormatter(
-                new PromptTemplateLoader(new DefaultResourceLoader()), () -> AS_OF, props);
+                new PromptTemplateLoader(), () -> AS_OF, props);
     }
 
     private RetrievedChunk chunk(String id, String text, String docId, String docName, Integer index, float score) {
@@ -404,9 +403,9 @@ class DefaultContextFormatterTest {
         RAGConfigProperties enabled = new RAGConfigProperties();
         enabled.setAsofEnabled(true);
         DefaultContextFormatter dayBefore = new DefaultContextFormatter(
-                new PromptTemplateLoader(new DefaultResourceLoader()), () -> LocalDate.of(2026, 10, 28), enabled);
+                new PromptTemplateLoader(), () -> LocalDate.of(2026, 10, 28), enabled);
         DefaultContextFormatter dayOf = new DefaultContextFormatter(
-                new PromptTemplateLoader(new DefaultResourceLoader()), () -> AS_OF, enabled);
+                new PromptTemplateLoader(), () -> AS_OF, enabled);
 
         String before = dayBefore.formatKbContext(List.of(), Set.of(), chunks, 100);
         String today = dayOf.formatKbContext(List.of(), Set.of(), chunks, 100);
