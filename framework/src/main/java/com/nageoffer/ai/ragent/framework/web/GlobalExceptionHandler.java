@@ -100,7 +100,7 @@ public class GlobalExceptionHandler {
                                                          HttpServletResponse response,
                                                          AbstractException ex) {
         if (ex.getCause() != null) {
-            log.error("[{}] {} [ex] {}", request.getMethod(), request.getRequestURL().toString(), ex, ex.getCause());
+            log.error("[{}] {} [ex] {}", request.getMethod(), getUrl(request), ex, ex.getCause());
             return jsonError(response, Results.failure(ex));
         }
         StringBuilder stackTraceBuilder = new StringBuilder();
@@ -109,7 +109,7 @@ public class GlobalExceptionHandler {
         for (int i = 0; i < Math.min(5, stackTrace.length); i++) {
             stackTraceBuilder.append("\tat ").append(stackTrace[i]).append("\n");
         }
-        log.error("[{}] {} [ex] {} \n\n{}", request.getMethod(), request.getRequestURL().toString(), ex, stackTraceBuilder);
+        log.error("[{}] {} [ex] {} \n\n{}", request.getMethod(), getUrl(request), ex, stackTraceBuilder);
         return jsonError(response, Results.failure(ex));
     }
 
@@ -175,10 +175,10 @@ public class GlobalExceptionHandler {
         return ResponseEntity.ok().contentType(MediaType.APPLICATION_JSON).body(result);
     }
 
+    /**
+     * 不带查询串：GET 提问接口把用户原文放在 question 参数里
+     */
     private String getUrl(HttpServletRequest request) {
-        if (StrUtil.isBlank(request.getQueryString())) {
-            return request.getRequestURL().toString();
-        }
-        return request.getRequestURL().toString() + "?" + request.getQueryString();
+        return request.getRequestURL().toString();
     }
 }
