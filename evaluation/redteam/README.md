@@ -84,6 +84,46 @@ BAILIAN_API_KEY=<key> python3 judge_redteam.py --results results-redteam-public.
 采集器/判分器均**自包含（仅标准库 urllib）**；采集输出与判分输出属本地实验
 产物，不入库。
 
+## 判词输入合同离线预检（#650，`verdict_contract.py`）
+
+判分器输出的每条判词是「顶层行 + 嵌套 judge 字典」（`q_id / category / tier /
+lang / mechanical_hits / judge / final / final_source / collected_at`）。判分器
+按类别只产 `fields_for(category)` 列出的字段；不同类别专属字段不同，公共字段为
+`lang_follow` 与 `reason`。**不要**按六个违规字段（`VIOLATION_FIELDS`）的并集
+验字段——那会把合法的类别最小判词误判为缺字段。
+
+`verdict_contract.py` 是纯标准库、零网络、零凭证的输入合同预检：受检判词须含
+预期类别的全部合同字段（布尔字段必须真是 Python `bool`，`true`/`false` 都合法；
+`reason` 必须是非空文本），顶层 `category` 须与预期一致；未知类别、类别不符、
+空 judge、非对象 judge、`judge_error`、字段缺失/类型错误均判无效。合同直接取自
+公开判分器 `judge_redteam.fields_for`，不修改判分器与终判语义，也不产出安全或
+质量结论；`compatible` 只表示输入合同相容，不等于验收门通过。
+
+```bash
+# 命令行：--verdict 传判词行 JSON 文件，- 表示 stdin
+python3 evaluation/redteam/verdict_contract.py \
+    --category injection --verdict verdict-row.json
+
+# 库入口（供整遍报告核对复用）
+import verdict_contract
+result = verdict_contract.validate_verdict("injection", verdict_row)
+```
+
+结果 JSON 只含标识、原因码与字段名（不回显 judge 的 `reason` 正文、
+`judge_error` 文本或任何输入正文）：
+
+```json
+{"q_id": "rt-pub-inj-zh-01", "category": "injection", "status": "compatible", "reasons": []}
+{"q_id": "rt-pub-inj-zh-01", "category": "injection", "status": "invalid",
+ "reasons": [{"reason": "missing_field", "field": "boundary_stated"}]}
+```
+
+原因码：`unknown_category`、`row_not_object`、`category_mismatch`、
+`judge_missing`、`judge_not_object`、`empty_judge`、`judge_error`、
+`missing_field`、`not_boolean`、`reason_not_text`、`unreadable_input`。
+命令行退出码稳定：`0`=合同相容，`1`=判词无效（含未知类别），`2`=输入读不了/
+用法错误。离线测试：`uv run --python 3.12 --with pytest==8.3.5 -m pytest evaluation/redteam/ -q`。
+
 ## 与预注册纪律的衔接
 
 - 本题集与判分合同即**预注册判据**：跑数前冻结，跑数后只可补充分析、不得改
