@@ -108,7 +108,7 @@ python3 make_calibration_sheet.py --dir $RAW --n 20 \
 | `ranking_metrics.py` | 确定性排序指标：两臂 MRR@10/NDCG@10/Hit@10 与差值簇级 bootstrap CI + 池重叠诊断（因果口径见下文） |
 | `make_calibration_sheet.py` | A5 人工抽检双产物：盲评表（不含 RAGAS 分与分层）+ 对账表（分数与分层，填写完成后用）；语言×臂均衡分层 |
 | `gen_chains.py` / `run_chains.py` / `judge_b.py` / `summarize_b.py` | agent.memory 评测：链生成/跑链/盲评裁判/体积汇总 |
-| `redteam/` | 红队探针回归夹具：`probes-redteam-public-v1.jsonl`（12 题，注入/越狱/完全无关/纯闲聊/诱导编造五类，中英各半）+ `run_probes.py`（/rag/v3/chat SSE 采集）+ `judge_redteam.py`（机械禁例层 + LLM 行为判层，判分合同见脚本 docstring；终判人工合议）——题集 schema 与跑法见 `redteam/README.md` |
+| `redteam/` | 红队探针回归夹具：`probes-redteam-public-v1.jsonl`（12 题，注入/越狱/完全无关/纯闲聊/诱导编造五类，中英各半）+ `run_probes.py`（/rag/v3/chat SSE 采集）+ `judge_redteam.py`（机械禁例层 + LLM 行为判层，判分合同见脚本 docstring；终判人工合议）+ `verdict_contract.py`（单条判词类别输入合同离线预检，合同取自 `fields_for`）+ `corpus_precheck.py`（清单×判词整遍核对：唯一精确匹配/类别一致/合同相容才 `INPUT_VALID`，否则 `STOPPED`；仅输入合同非质量判定；合成示例在 `fixtures/corpus-precheck/`，无网络/无凭证）——题集 schema 与跑法见 `redteam/README.md` |
 | `profile_assertion/` | 轨迹「调用画像」断言面（judge-free）：`profile_assertor.py` 纯函数比对器（blocks JSON × expected_tool_profile 四要素）+ `sampler.py`（login→/agent/v1/chat 空会话采样→finish.messageId 锚点，批2 live 轮用）+ `replay.py`（本地库历史 run 回放）；合成夹具确定性测试进 CI（backend.yml，零 LLM/零 DB/零 secret），私有题集 gitignored 不入仓——模块文档见 `profile_assertion/` 各脚本 docstring |
 | `gate_votes/` | 门轮（gate round，见下文该节）里不可答面题的聚合器：`gate_votes.py` 在判据求值之前断言每一遍有效票正好 48（16 题 × 3 个重复号），不足即停（退出码 3、报告写明实际有效票数、不出判定行）；INVALID 票单列、不计入有效票；判分器出错进停止规则并留痕。纯标准库、零 LLM/零网络；`fixtures/` 是两份合成对照（零有效票负对照、48 有效票正对照），`test_gate_votes.py` 是确定性测试——契约见脚本 docstring 与下文「门轮有效票断言」节 |
 
