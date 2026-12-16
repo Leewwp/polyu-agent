@@ -34,7 +34,6 @@ import com.nageoffer.ai.ragent.news.fetch.RawNewsItem;
 import com.nageoffer.ai.ragent.rag.core.prompt.PromptTemplateLoader;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.springframework.core.io.DefaultResourceLoader;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -105,7 +104,7 @@ class NewsPipelineReplayTest {
         enrichService = new NewsEnrichService(store.mapper, sourceMapper,
                 mock(NewsTopicMapper.class), mock(NewsItemTopicMapper.class),
                 httpFetchClient, new HtmlDocumentParser(), mockBudget(),
-                new PromptTemplateLoader(new DefaultResourceLoader()),
+                new PromptTemplateLoader(),
                 new com.fasterxml.jackson.databind.ObjectMapper(), properties, clock);
     }
 

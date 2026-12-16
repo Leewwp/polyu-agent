@@ -645,7 +645,7 @@ class NewsEnrichServiceTests {
     }
 
     private NewsEnrichService serviceWithRealTemplateLoader() {
-        PromptTemplateLoader loader = new PromptTemplateLoader(new org.springframework.core.io.DefaultResourceLoader());
+        PromptTemplateLoader loader = new PromptTemplateLoader();
         return new NewsEnrichService(itemMapper, sourceMapper, topicMapper, itemTopicMapper,
                 httpFetchClient, new HtmlDocumentParser(), llmBudgetService,
                 loader, new com.fasterxml.jackson.databind.ObjectMapper(), fetchProperties);
