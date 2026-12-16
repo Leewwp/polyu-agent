@@ -1,7 +1,7 @@
 # 上游行为同步执行计划
 
 - 制定日期：2026-12-16
-- 状态：B0 已完成；B1a、B1b、B1c、B1d、B3 已验证并合入本地 main；B4/B5 待回放，B2/B6/B7 仅登记处置（详见 `upstream-sync-20261216-matrix.md`）
+- 状态：B0 已完成；B1a、B1b、B1c、B1d、B3 已验证并合入本地 main；B4/B5 待回放，B2/B6/B7 仅登记处置；专项验收、实际应用运行与 #638/#569/#596 交接见 `upstream-sync-20261216-handoff.md`（详见 `upstream-sync-20261216-matrix.md`）
 - 产品基线：`origin/main` `7ff44e2c5a5c4749002b8e57f330bcbe24b4dfd4`
 - 上游证据：`d3b541916e93b3d710c8f174e62fc926940b57a2`
 - 对照实现：`origin/feat/569-upstream-window5` `3df914411df1a8a6459549d0ba74da6d276a5877`

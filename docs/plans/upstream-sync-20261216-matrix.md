@@ -213,3 +213,10 @@
 - 未决行为：B4 收益裁剪与摘要提示、B5a JSON 真实兼容性、B5b 空分类、B5c 多子问题、B6 输入审核、B7 供应商/可选功能、B2 用量/追踪缺口，以及另列候选（`03c0d160` 等）。
 - 受阻原因：真实模型凭据/知识库/数据库/Redis 不可用且无 B4/B5 固定回放集。
 - 下一步：下次核对起点为本轮目标 `d3b54191`，继承所有未决项；先补齐隔离回放环境再按 B4/B5 条件逐项评审。
+
+## 7. 专项验收与实际应用运行（2026-12-16 补充）
+
+- B1a 定向验收：`UpstreamErrorTest` 7 项、`ModelClientErrorBodyLeakTest` 7 项通过（均覆盖回显标记不入日志/异常链/对外异常，状态分类不变）。
+- B1d 定向验收：`RoutingLLMServiceContentRejectionTest` 3 项、`ModelRoutingExecutorTest` 10 项通过（同步/流式/共用路由、拒收不计熔断、既有计数不清零、普通故障熔断恢复、未知 400 不按文案归类）。
+- 实际应用运行：`./mvnw -DskipTests package` 后使用本机 PG 5434/Redis 6381/MinIO 9000/RocketMQ 9876 启动 `bootstrap-0.0.1-SNAPSHOT.jar`，`SERVER_PORT=19090`、`RAG_KEYWORD_TYPE=none`、`RAG_SEARCH_CHANNELS_KEYWORD_ENABLED=false`；9.455 秒启动成功（context `/api/ragent`），`GET /api/ragent/`、`/api/ragent/rag/settings/engine`、`/api/ragent/user/me?token=abc` 返回 HTTP 200 与既有未登录 JSON（`A000001`）；MCP 未启动按 fail-soft 记录；未进行真实模型调用。
+- 交接见 `upstream-sync-20261216-handoff.md`（与 #569/#596 逐项对照、旧票与下游阻塞处置、远端合入状态以 PR / #638 评论为准）。
