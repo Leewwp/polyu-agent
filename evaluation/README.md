@@ -111,6 +111,8 @@ python3 make_calibration_sheet.py --dir $RAW --n 20 \
 | `redteam/` | 红队探针回归夹具：`probes-redteam-public-v1.jsonl`（12 题，注入/越狱/完全无关/纯闲聊/诱导编造五类，中英各半）+ `run_probes.py`（/rag/v3/chat SSE 采集）+ `judge_redteam.py`（机械禁例层 + LLM 行为判层，判分合同见脚本 docstring；终判人工合议）+ `verdict_contract.py`（单条判词类别输入合同离线预检，合同取自 `fields_for`）+ `corpus_precheck.py`（清单×判词整遍核对：唯一精确匹配/类别一致/合同相容才 `INPUT_VALID`，否则 `STOPPED`；仅输入合同非质量判定；合成示例在 `fixtures/corpus-precheck/`，无网络/无凭证）——题集 schema 与跑法见 `redteam/README.md` |
 | `profile_assertion/` | 轨迹「调用画像」断言面（judge-free）：`profile_assertor.py` 纯函数比对器（blocks JSON × expected_tool_profile 四要素）+ `sampler.py`（login→/agent/v1/chat 空会话采样→finish.messageId 锚点，批2 live 轮用）+ `replay.py`（本地库历史 run 回放）；合成夹具确定性测试进 CI（backend.yml，零 LLM/零 DB/零 secret），私有题集 gitignored 不入仓——模块文档见 `profile_assertion/` 各脚本 docstring |
 | `gate_votes/` | 门轮（gate round，见下文该节）里不可答面题的聚合器：`gate_votes.py` 在判据求值之前断言每一遍有效票正好 48（16 题 × 3 个重复号），不足即停（退出码 3、报告写明实际有效票数、不出判定行）；INVALID 票单列、不计入有效票；判分器出错进停止规则并留痕。纯标准库、零 LLM/零网络；`fixtures/` 是两份合成对照（零有效票负对照、48 有效票正对照），`test_gate_votes.py` 是确定性测试——契约见脚本 docstring 与下文「门轮有效票断言」节 |
+| `calibrate_judge_input.py` | #580 准备：从未校准判分输入件生成受信日校准件（逐行 HKT 受信日、`answer_transform=strip_citations+strip_asof`），并离线校验判分输入锁（锁键 + 登记变换重算）；报告 `scope=input_contract_only`，不是质量判定。纯标准库、零 LLM/零网络/零库 |
+| `eval_probe_admin.py` | #580 准备：本地隔离评测栈（仅 `127.0.0.1:5434` 的 `polyu-pg`）测试账号的既有 `admin`/`user` 角色授予与回滚；不改生产权限模型、不打印凭据 |
 
 ## 门轮有效票断言（gate_votes）
 
@@ -150,6 +152,50 @@ python3 evaluation/gate_votes/gate_votes.py \
   或同一组文件标成两遍，都照常求值，只能对着报告核出来。
 
 本地跑测试（只需 pytest）：`python3 -m pytest evaluation/gate_votes/ -q`。
+
+## #580 判分输入两处未决项的离线准备
+
+旧 #580 仍停窗，本节只是续测前的离线准备：不启动门轮、不发模型请求、不改生产配置或默认行为。两处未决项
+（评测检索漏斗端点 `/rag/eval` 要管理员角色而探针号是 `role=user`；受信日校准件没有出件脚本、判分输入锁
+只认 `strip_citations` 一种变换）的做法如下：
+
+1. **评测端点管理员权限（仅本地隔离评测栈的测试账号）**：沿用仓库既有角色模型（`t_user.role` 的
+   `admin`/`user`，`SaTokenStpInterfaceImpl` 每请求现读），不新增权限机制、不改 `SaTokenConfig` 管理面
+   清单、不改生产业务权限模型。`eval_probe_admin.py` 只操作本地隔离评测栈容器 `polyu-pg`（执行前用
+   `docker inspect` 核对端口绑定必须是 `127.0.0.1:5434`，否则拒绝），授予与回滚幂等；角色现读，改完下一条
+   请求生效，无需重启或重新登录。回滚把测试账号改回 `user`：
+
+   ```bash
+   python3 -I -B evaluation/eval_probe_admin.py grant \\
+       --probe-account-json research/longrun-20261125/notes/smoke-596/probe-account.json
+   python3 -I -B evaluation/eval_probe_admin.py revoke \\
+       --probe-account-json research/longrun-20261125/notes/smoke-596/probe-account.json
+   ```
+
+2. **受信日校准件出件与判分输入锁**：`calibrate_judge_input.py` 从 `build_judge_input.py build` 的未校准
+   输入件出发，逐行以 `collected_at` 的 HKT 日期为受信日，按既有 `calibrate_asof.py` 口径剥「同时含受信
+   日期原文与 as-of 标记词」的句子，输出 `…-calib.jsonl`（`answer_transform=strip_citations+strip_asof`、
+   `trusted_date`、`asof_stripped`；`answer_raw` 保留不动）。`lock-check` 按登记变换从 `answer_raw` +
+   `collected_at` 重算，核对同臂采集件的 `q_id/task_id/collected_at/answer_raw` 与 `answer`，报告固定
+   `scope=input_contract_only`、`is_quality_or_acceptance_verdict=false`；退出码 `0=LOCK_OK`、`3=STOPPED`。
+   旧 #580 冻结件（`research/gate-kb-evidence-20261125/` 的脚本与 `FREEZE.txt`）不改；续测须另立新合同、
+   重新冻结并把校准件纳入来源清单。
+
+   ```bash
+   python3 -I -B evaluation/calibrate_judge_input.py calibrate \\
+       --input runs/off/ragas-input/ragas-input-off-p1.jsonl \\
+       --out runs/off/ragas-input/ragas-input-off-p1-calib.jsonl
+   python3 -I -B evaluation/calibrate_judge_input.py lock-check \\
+       --results runs/off/evalset/evalset-off-p1.jsonl \\
+       --input runs/off/ragas-input/ragas-input-off-p1.jsonl \\
+       --calib runs/off/ragas-input/ragas-input-off-p1-calib.jsonl \\
+       --out /tmp/judge-input-lock-off-p1.json
+   ```
+
+离线自测（合成夹具，零 LLM/零网络/零 DB/零凭证）：`python3 -I -B evaluation/calibrate_judge_input.py selftest`
+与 `python3 -I -B evaluation/eval_probe_admin.py selftest`。红队判词的输入合同离线预检仍由
+`evaluation/redteam/corpus_precheck.py`（#649）承担；其报告同样固定 `scope=input_contract_only`，只表示输入
+合同相容，不是质量或验收判定。
 
 ## 采集面口径（重要）
 
