@@ -966,7 +966,7 @@ function PipelineDialog({ open, mode, pipeline, onOpenChange, onSubmit }: Pipeli
       }
       const nodesForm = parsed.map((item) => buildNodeForm(item as IngestionPipelineNode));
       return { ok: true as const, nodes: nodesForm };
-    } catch (error) {
+    } catch {
       return { ok: false as const, message: "节点配置JSON格式错误" };
     }
   };
@@ -1026,7 +1026,7 @@ function PipelineDialog({ open, mode, pipeline, onOpenChange, onSubmit }: Pipeli
             form.setError("nodesJson", { message: "每个节点必须包含 nodeId 与 nodeType" });
             return;
           }
-        } catch (error) {
+        } catch {
           form.setError("nodesJson", { message: "节点配置JSON格式错误" });
           return;
         }
