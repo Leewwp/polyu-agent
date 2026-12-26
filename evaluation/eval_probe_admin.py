@@ -79,21 +79,25 @@ def resolve_user_id(args):
 
 
 def is_local_eval_binding(bindings):
-    """docker inspect 的 PortBindings 是否为本地隔离栈（仅 127.0.0.1:5434 -> 5432/tcp）。"""
+    """docker inspect 的 PortBindings 是否为本地隔离栈（仅发布在 127.0.0.1）。
+
+    5432/tcp 必须非空且每个绑定都严格是 127.0.0.1:5434；其他端口绑定也必须是回环地址；
+    只要存在一条非回环绑定（如 0.0.0.0 / ::）就拒绝，避免「多条绑定取其一」放过公开暴露。
+    """
     if not isinstance(bindings, dict):
         return False
     entries = bindings.get(EXPECTED_PORT_KEY)
     if not isinstance(entries, list) or not entries:
         return False
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        if (
-            entry.get("HostIp") == EXPECTED_HOST_IP
-            and str(entry.get("HostPort")) == EXPECTED_HOST_PORT
-        ):
-            return True
-    return False
+    for port_key, port_entries in bindings.items():
+        if not isinstance(port_entries, list) or not port_entries:
+            return False
+        for entry in port_entries:
+            if not isinstance(entry, dict) or entry.get("HostIp") != EXPECTED_HOST_IP:
+                return False
+            if port_key == EXPECTED_PORT_KEY and str(entry.get("HostPort")) != EXPECTED_HOST_PORT:
+                return False
+    return True
 
 
 def build_sql(action, user_id):
@@ -250,6 +254,28 @@ def selftest():
         )
         and not is_local_eval_binding(
             {"5432/tcp": [{"HostIp": "127.0.0.1", "HostPort": "5432"}]}
+        )
+        and not is_local_eval_binding(
+            {
+                "5432/tcp": [
+                    {"HostIp": "127.0.0.1", "HostPort": "5434"},
+                    {"HostIp": "0.0.0.0", "HostPort": "5434"},
+                ]
+            }
+        )
+        and not is_local_eval_binding(
+            {
+                "5432/tcp": [{"HostIp": "127.0.0.1", "HostPort": "5434"}],
+                "80/tcp": [{"HostIp": "0.0.0.0", "HostPort": "8080"}],
+            }
+        )
+        and not is_local_eval_binding(
+            {
+                "5432/tcp": [
+                    {"HostIp": "127.0.0.1", "HostPort": "5434"},
+                    {"HostIp": "::", "HostPort": "5434"},
+                ]
+            }
         )
         and not is_local_eval_binding({})
         and not is_local_eval_binding(None),
