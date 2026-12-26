@@ -1,0 +1,35 @@
+# ES 服务端镜像与 analysis-ik 插件版本一致性门（PR 触发，零 secrets、离线）
+#
+# 背景：#629 仅把 Dockerfile FROM 升到 9.6.0 而 IK ZIP 仍面向 9.4.2，es-ik 镜像在
+# `elasticsearch-plugin install` 阶段 exit 70，整条 deploy 跳过（run 49962742092）。
+# 本工作流在 PR 上用仓库脚本解析真实 Dockerfile / ZIP 内 plugin-descriptor.properties /
+# compose / deploy.yml 构建矩阵与触发路径；错配、缺失、多义或路径漂移即非零退出。
+# 纯 python3 标准库实现，无网络、无生产密钥。脚本同时输出 Java 客户端版本托管说明
+# （elasticsearch-java 9.x 客户端与服务端同大版本兼容；服务端镜像与插件必须严格同版）。
+name: es-plugin-compat
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "resources/docker/polyu-es-stack-9.4.2.Dockerfile"
+      - "resources/docker/elasticsearch-analysis-ik-9.4.2.zip"
+      - "resources/docker/polyu-es-stack-9.4.2.compose.yaml"
+      - "resources/docker/check-es-plugin-compat.py"
+      - ".github/workflows/deploy.yml"
+      - ".github/workflows/es-plugin-compat.yml"
+      - "pom.xml"
+      - "rag/pom.xml"
+
+permissions:
+  contents: read
+
+jobs:
+  es-plugin-compat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # action 按 commit-SHA 钉版（与 deploy.yml / backend.yml 同款，防 tag 漂移投毒）
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Check ES server image / IK plugin version consistency
+        run: python3 -I -B resources/docker/check-es-plugin-compat.py
