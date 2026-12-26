@@ -79,6 +79,17 @@ public class StreamTaskManager {
             .maximumSize(10000)  // 限制最大数量，基本上不可能超出这个数量。如果觉得不稳妥，可以把值调大并在配置文件声明
             .build();
 
+    /**
+     * 本机生命周期回调（SSE 超时/断连）在任务登记前到达时的待定取消意图。
+     * 用户主动停止跨节点仍走 Redis 标记与广播；这里只保留无登录用户的系统侧本机取消，
+     * 登记时与 Redis 标记一样由 register 复核并消费。沿用短 TTL 与有界容量，
+     * 防止启动失败等路径留下无主条目
+     */
+    private final Cache<String, Boolean> pendingLocalCancels = CacheBuilder.newBuilder()
+            .expireAfterWrite(PENDING_CANCEL_TTL)
+            .maximumSize(10000)
+            .build();
+
     private final RedissonClient redissonClient;
     private int listenerId = -1;
 
@@ -127,9 +138,21 @@ public class StreamTaskManager {
             RBucket<String> owner = redissonClient.getBucket(ownerKey(taskId));
             owner.set(ownerUserId, CANCEL_TTL);
         }
-        if (isTaskCancelledInRedis(taskId, taskInfo)) {
+        if (isTaskCancelledInRedis(taskId, taskInfo) || consumePendingLocalCancel(taskId, taskInfo)) {
             runFinalizerOnce(taskId, taskInfo);
         }
+    }
+
+    /**
+     * 消费登记前到达的本机取消意图；与 cancelLocal 的「记下待定标记后复查登记表」
+     * 构成双向检查，确保取消不会落进登记前查不到任务、登记后又没人复核的缝隙
+     */
+    private boolean consumePendingLocalCancel(String taskId, StreamTaskInfo taskInfo) {
+        if (!pendingLocalCancels.asMap().remove(taskId, Boolean.TRUE)) {
+            return false;
+        }
+        taskInfo.cancelled.set(true);
+        return true;
     }
 
     /**
@@ -229,9 +252,31 @@ public class StreamTaskManager {
     private void cancelLocal(String taskId, String requester) {
         StreamTaskInfo taskInfo = tasks.getIfPresent(taskId);
         if (taskInfo == null) {
+            rememberPendingLocalCancel(taskId, requester);
             return;
         }
+        cancelTask(taskId, taskInfo, requester);
+    }
 
+    /**
+     * 本机断连/超时可能早于 register 到达，此时本地任务表还查不到任务。
+     * 系统侧取消意图先记在本地待定表，再复查一次登记表：
+     * 若 register 恰好在此间创建了记录，直接走幂等取消；否则由 register 设置属主与收尾回调后消费。
+     * 用户侧取消的待定标记已由发布端写入 Redis 并在 register 复核属主，这里不重复留存
+     */
+    private void rememberPendingLocalCancel(String taskId, String requester) {
+        if (!SYSTEM_REQUESTER.equals(requester)) {
+            return;
+        }
+        pendingLocalCancels.put(taskId, Boolean.TRUE);
+        StreamTaskInfo registered = tasks.getIfPresent(taskId);
+        if (registered != null) {
+            pendingLocalCancels.invalidate(taskId);
+            cancelTask(taskId, registered, requester);
+        }
+    }
+
+    private void cancelTask(String taskId, StreamTaskInfo taskInfo, String requester) {
         // 执行端复核发起方：taskId 时间有序可预测，越权取消喷得中就成
         // 不匹配时连 cancelled 都不置——置了会让 register 的复核短路，等于把标记复核那道门绕开
         if (isRequesterDenied(taskInfo, requester)) {
@@ -273,6 +318,7 @@ public class StreamTaskManager {
     public void unregister(String taskId) {
         // 清理本地缓存
         tasks.invalidate(taskId);
+        pendingLocalCancels.invalidate(taskId);
 
         // 清理Redis
         redissonClient.getBucket(cancelKey(taskId)).deleteAsync();
