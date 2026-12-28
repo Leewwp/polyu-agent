@@ -150,7 +150,33 @@ class Run:
             "docker", "build", "--platform", self.args.es_platform,
             "--iidfile", self.output / "es-ik-image-id", "-f", ES_DOCKERFILE, "resources/docker",
         ], timeout=360)
-        return self.args.es_platform
+        image = (self.output / "es-ik-image-id").read_text().strip()
+        name = self.project + "-ik"
+        created = self.capture(["docker", "create", "--network", "none", "--platform", self.args.es_platform,
+                                "--name", name, "-e", "discovery.type=single-node", "-e", "xpack.security.enabled=false",
+                                "-e", "ES_JAVA_OPTS=-Xms512m -Xmx512m -XX:ActiveProcessorCount=2", image])
+        require(created.returncode == 0, "could not create isolated ES container")
+        cid = created.stdout.strip()
+        try:
+            self.command("es-ik-image-start", ["docker", "start", cid])
+            deadline = time.monotonic() + 150
+            while time.monotonic() < deadline:
+                response = self.capture(["docker", "exec", cid, "curl", "-fsS", "--max-time", "5",
+                                         "-H", "Content-Type: application/json", "-d",
+                                         json.dumps({"analyzer": "ik_max_word", "text": "香港理工大学"}),
+                                         "http://127.0.0.1:9200/_analyze"])
+                if response.returncode == 0:
+                    tokens = [item["token"] for item in json.loads(response.stdout)["tokens"]]
+                    require(tokens and "香港" in tokens, "unexpected IK tokenizer response")
+                    (self.output / "es-ik-image-tokens.json").write_text(json.dumps(tokens, ensure_ascii=False))
+                    return f"{self.args.es_platform}, ik_max_word returned {len(tokens)} tokens"
+                time.sleep(3)
+            raise Failure("ES did not answer the IK analysis request")
+        finally:
+            try:
+                self.command("es-ik-image-logs", ["docker", "logs", "--tail", "80", cid])
+            finally:
+                self.command("es-ik-image-remove", ["docker", "rm", "-fv", cid])
 
     def build_backend(self):
         switches = ["-o"] if self.args.maven_offline else []
@@ -184,6 +210,11 @@ class Run:
         return f"Maven packaged the candidate after {sum(totals.values())} tests"
 
     def build_frontend(self):
+        frontend = ROOT / "frontend"
+        require(not any((frontend / name).exists() for name in (".env.local", ".env.production", ".env.production.local")),
+                "run acceptance in a clean checkout without Vite overrides")
+        require(self.capture(["git", "diff", "--quiet", "HEAD", "--", "frontend/.env"]).returncode == 0,
+                "tracked frontend environment differs from the tested revision")
         version = self.capture(["node", "-p", "process.versions.node"])
         require(version.returncode == 0 and version.stdout.startswith("24."), "Node 24 is required")
         node_env = {key: self.env.pop(key) for key in list(self.env)
@@ -381,8 +412,14 @@ class Run:
             self.compose("cleanup-stack", "logs", "--no-color", timeout=25)
         except (Failure, OSError, subprocess.TimeoutExpired) as exc:
             print(f"Compose logs unavailable: {exc}", file=sys.stderr)
-        self.compose("cleanup", "down", "-v", "--remove-orphans", "--timeout", "5", timeout=60)
-        return self.cleanup()
+        try:
+            self.compose("cleanup", "down", "-v", "--remove-orphans", "--timeout", "5", timeout=60)
+        finally:
+            try:
+                result = self.cleanup()
+            finally:
+                self.remove_runtime()
+        return result
 
 
 def interrupted(signum, _frame):

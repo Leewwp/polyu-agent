@@ -36,7 +36,7 @@ requires an npm registry that serves the audit endpoint.
   changes only the FROM version in a temporary fixture and requires the
   specific mismatch failure. `--es-only` runs this gate without starting the
   stack. Add `--es-platform linux/amd64` or `--es-platform linux/arm64` to
-  build the actual image for that platform.
+  build the actual image for that platform and exercise IK tokenization in a network-isolated container.
 
 `result.json` records the Git revision, scenario status, durations and
 associated logs or screenshots. Every required scenario must pass for exit

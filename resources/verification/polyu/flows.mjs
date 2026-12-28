@@ -177,10 +177,13 @@ async function api() {
   const { conversationId, taskId } = meta.data;
   await waitFor(async () => (await fetch(`${base}/fixture-model/slow`)).status === 204, 'slow model request');
   await rejected(`/agent/v1/stop?taskId=${taskId}`, { method: 'POST', cookie: admin, peer: true }, /任务不存在或已结束/);
+  const cancelStart = Date.now();
   await stop(user, taskId, true);
   await stop(user, taskId, true);
   const cancelledFrames = await all(first);
   terminal(cancelledFrames, 'cancel');
+  assert(Date.now() - cancelStart < 8000, 'cross-instance stop must complete before the 16s slow response');
+  assert.doesNotMatch(JSON.stringify(cancelledFrames), /Fixture slow final answer/);
   assert.equal(cancelledFrames.at(-2).data.messageStatus, 'INTERRUPTED');
 
   const second = stream(user, next, { conversationId, peer: true });
@@ -195,6 +198,7 @@ async function api() {
   assert.equal(secondFrames.at(-2).data.messageStatus, 'NORMAL');
   const history = await ok(`/agent/v1/conversations/${conversationId}/messages`, { cookie: user });
   assert.equal(history.filter(message => message.role === 'user').length, 2);
+  assert.doesNotMatch(JSON.stringify(history), /Fixture slow final answer/);
   assert.equal(history.filter(message => message.content?.includes('Fixture next final answer.')).length, 1);
   console.log('real Redis + two JVMs: other-user stop denied, peer stop + repeat, same-session reask survives late old task stop');
 }
