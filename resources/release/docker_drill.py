@@ -1,0 +1,340 @@
+"""Use an isolated Compose project to run the same release worker over two image versions."""
+
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import release
+from probe import probe
+
+
+SERVER = r'''
+import http.server
+import json
+import os
+import re
+import ssl
+import sys
+import urllib.request
+
+role, = sys.argv[1:]
+version = os.environ["FIXTURE_VERSION"]
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path == "/health":
+            body, media = b"ok", "text/plain"
+        elif role == "gateway" and path.startswith("/api/"):
+            with urllib.request.urlopen("http://polyu-app:8000" + self.path, timeout=3) as upstream:
+                body, media = upstream.read(), upstream.headers.get_content_type()
+        elif role == "gateway" and path == "/":
+            body = f'<script type="module" src="/assets/{version}.js"></script>'.encode()
+            media = "text/html"
+        elif role == "gateway" and version != "missing-js" and path == f"/assets/{version}.js":
+            body, media = f'export const release = "{version}";'.encode(), "text/javascript"
+        elif role == "app" and path.endswith("/user/me"):
+            body = json.dumps({"code": "A000001", "message": "未登录或登录已过期", "data": None}).encode()
+            media = "application/json"
+        elif role == "app" and path.endswith("/news/list"):
+            body, media = b'{"code":"0","data":{"records":[]}}', "application/json"
+        else:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", media)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+server = http.server.ThreadingHTTPServer(("0.0.0.0", 8000), Handler)
+if role == "gateway":
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain("/tls/cert.pem", "/tls/key.pem")
+    server.socket = ctx.wrap_socket(server.socket, server_side=True)
+server.serve_forever()
+'''
+
+
+class Drill(release.Controller):
+    def __init__(self, root):
+        super().__init__(root)
+        self.project = f"polyu-release-drill-{secrets.token_hex(4)}"
+        self.failed_bundle = None
+        self.fail_public = False
+
+    def compose(self, bundle, *args, **kwargs):
+        if bundle.name == self.failed_bundle and args[0] == "up" and args[-1] == "polyu-app":
+            raise release.ReleaseError("injected-app-roll-failure")
+        return super().compose(bundle, *args, **kwargs)
+
+    def verify_site(self, news, nonce, public=False):
+        if public and self.fail_public:
+            raise release.ReleaseError("injected-host-public-dns-failure")
+        port = self.compose(self.root, "port", "polyu-nginx", "8000").rsplit(":", 1)[1]
+        try:
+            return probe("https://localhost:" + port, news, nonce, origin="127.0.0.1", ca_file=self.root / "cert.pem",
+                         deadline=self.tick_deadline)
+        except release.ProbeError as exc:
+            raise release.ReleaseError(str(exc)) from exc
+
+    def wait_for(self, phase, tries=90):
+        for _ in range(tries):
+            with self.locked():
+                self.tick()
+            tx = self.state()["tx"]
+            if tx["phase"] == phase:
+                return tx
+            if tx["phase"] in ("aborted", "frozen"):
+                raise RuntimeError(json.dumps(self.status(tx)))
+            release.time.sleep(1)
+        raise RuntimeError(f"expected {phase}, got {tx['phase']}")
+
+    def wait_healthy(self):
+        for _ in range(30):
+            if self.ready(self.inventory()):
+                return
+            release.time.sleep(1)
+        raise RuntimeError("isolated stack did not become healthy")
+
+    def advance_time(self, **fields):
+        state = self.state()
+        state["tx"].update(fields)
+        self.save(state)
+
+
+def check(condition, failure):
+    if not condition:
+        raise RuntimeError(failure)
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="polyu-guard-drill-") as tmp:
+        root = Path(tmp)
+        controller = Drill(root)
+        base_tag = f"{controller.project}:baseline"
+        broken_tag = f"{controller.project}:missing-js"
+        healthy_tag = f"{controller.project}:healthy"
+        try:
+            context = root / "fixture"
+            context.mkdir()
+            (context / "server.py").write_text(SERVER)
+            (context / "Dockerfile").write_text(
+                "FROM python:3-alpine\nARG VERSION\nENV FIXTURE_VERSION=$VERSION\nCOPY server.py /server.py\n"
+            )
+            subprocess.run(["openssl", "req", "-new", "-x509", "-days", "1", "-nodes", "-newkey", "rsa:2048",
+                            "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+                            "-keyout", str(root / "key.pem"), "-out", str(root / "cert.pem")],
+                           check=True, capture_output=True)
+            for tag in (base_tag, broken_tag, healthy_tag):
+                subprocess.run(["docker", "build", "--tag", tag, "--build-arg", "VERSION=" + tag.split(":")[1],
+                                str(context)], check=True, capture_output=True, timeout=180)
+            roles = {"polyu-nginx": "gateway", "polyu-app": "app"}
+            services = {}
+            for service in release.SERVICE_ORDER:
+                service_cfg = {
+                    "image": base_tag, "init": True, "command": ["python", "/server.py", roles.get(service, "worker")],
+                    "healthcheck": {"test": ["CMD", "python", "-c", "import socket; socket.create_connection(('localhost',8000),2)"],
+                                    "interval": "1s", "timeout": "2s", "retries": 30},
+                }
+                if service == "polyu-nginx":
+                    service_cfg["ports"] = ["127.0.0.1::8000"]
+                    service_cfg["volumes"] = ["./cert.pem:/tls/cert.pem:ro", "./key.pem:/tls/key.pem:ro"]
+                if service == "polyu-app":
+                    service_cfg["environment"] = {"RAG_NEWS_ENABLED": "${RAG_NEWS_ENABLED:-true}"}
+                services[service] = service_cfg
+            (root / release.FILES[0]).write_text(json.dumps({"services": services}))
+            for name in release.FILES[1:]:
+                (root / name).write_text("-- isolated release drill\n")
+            controller.env_file.touch(mode=0o600)
+            os.chmod(controller.env_file, 0o600)
+            controller.bundle_directory.mkdir(parents=True)
+            (controller.directory / "results").mkdir()
+            (controller.directory / "config.key").write_bytes(secrets.token_bytes(32))
+            controller.compose(root, "up", "-d", "--wait", "--pull", "never", timeout=90)
+            inventory = controller.inventory()
+            check(controller.ready(inventory), "fixture services failed initial health checks")
+            baseline_id = controller.image(base_tag)["id"]
+            candidate_id = controller.image(broken_tag)["id"]
+            check(baseline_id != candidate_id, "fixture image versions are indistinguishable")
+
+            def prepare(label, sha, rolling):
+                images = {svc: {"id": rolling if svc in release.ROLL else baseline_id, "ref": label}
+                          for svc in release.IMAGES}
+                bundle = controller.materialize(root, label, images)
+                pinned = {svc: images[svc]["id"] if svc in images else inventory[svc]["id"]
+                          for svc in release.SERVICE_ORDER}
+                return controller.manifest(bundle, {"source": sha, "build": "11-1", "compatibility": "drill"},
+                                           images, pinned, True)
+
+            baseline = prepare("baseline", "a" * 40, baseline_id)
+            candidate = prepare("candidate", "b" * 40, candidate_id)
+            healthy = prepare("healthy", "c" * 40, controller.image(healthy_tag)["id"])
+            healthy["operations_managed"] = True
+            first = controller.verify_site(True, "drill-baseline")
+            controller.verify_runtime_config(root)
+
+            def queue(ident, proposed):
+                state = controller.state()
+                if (root / release.FILES[0]).read_bytes() == controller.operations_file(controller.bundle_directory / baseline["bundle"]):
+                    baseline["operations_managed"] = True
+                state.update(current=baseline, freeze=None, repair=None, monitor_at=release.time.time(),
+                             tx={"id": ident, "phase": "queued", "candidate": proposed,
+                                 "deadline": release.time.time() + 120})
+                controller.save(state)
+
+            state = controller.state()
+            controller.heartbeat()
+            controller.save({**state, "current": baseline, "monitor_at": release.time.time(), "alert_test": "11-1",
+                             "alerts": {"11-1": {"id": "11-1", "synthetic": True, "confirmed": "11-1"}}})
+            bad_inbox = controller.inbox / "12-1"
+            bad_inbox.mkdir(parents=True)
+            (bad_inbox / "request.json").write_text('{"source":"invalid-build"}')
+            try:
+                controller.stage("12-1", "fixture", "fixture-token")
+            except release.ReleaseError as exc:
+                check(str(exc) == "invalid-request", "incorrect build failure")
+            else:
+                raise RuntimeError("invalid build entered the release queue")
+            check(controller.state()["tx"] is None, "failed build created a transaction")
+            controller.owned(controller.inventory(), baseline, exact=True)
+            print("PASS: rejected build evidence, baseline runtime unchanged.", flush=True)
+
+            queue("13-1", candidate)
+            controller.wait_for("warming")
+            controller.wait_healthy()
+            actual = controller.inventory()
+            check(all(actual[svc]["id"] == candidate_id for svc in release.ROLL),
+                  "candidate image IDs do not match running app, nginx and MCP")
+            check(actual["polyu-es"]["id"] == baseline_id, "stateful search image changed")
+            try:
+                controller.verify_site(True, "drill-broken")
+            except release.ReleaseError as exc:
+                check(str(exc) == "vite-module-missing:http-404", f"expected missing JS probe result, got {exc}")
+            else:
+                raise RuntimeError("missing JavaScript was accepted")
+            controller.advance_time(deadline=release.time.time() - 1)
+            controller.wait_for("recovery-queued")
+            subprocess.run([sys.executable, "-B", __file__, "--recover", str(root), controller.project],
+                           check=True, timeout=160)
+            tx = controller.state()["tx"]
+            check("vite-module-missing" in tx["reason"], "wrong rollback trigger")
+            check(controller.verify_site(True, "drill-restored") == first, "baseline frontend fingerprint changed")
+            controller.owned(controller.inventory(), baseline, exact=True)
+            check(controller.state()["current"]["source"] == baseline["source"], "baseline ledger advanced on failure")
+            check(candidate["source"] in controller.state()["blocked"], "bad SHA was not quarantined")
+            print("PASS: missing JavaScript detected at origin, independent process restored four known images, bad SHA quarantined.", flush=True)
+
+            queue("14-1", healthy)
+            controller.failed_bundle = healthy["bundle"]
+            controller.wait_for("recovery-queued")
+            partial = controller.inventory()
+            check(partial["polyu-mcp"]["id"] == healthy["inventory"]["polyu-mcp"], "MCP was not switched first")
+            check(partial["polyu-app"]["id"] == baseline_id, "application switched before the injected failure")
+            controller.wait_for("recovered")
+            controller.owned(controller.inventory(), baseline, exact=True)
+            print("PASS: partial switch recovered in a new tick, MCP changed before application.", flush=True)
+
+            queue("15-1", healthy)
+            controller.failed_bundle = None
+            controller.wait_for("warming")
+            controller.compose(controller.bundle_directory / baseline["bundle"], "up", "-d", "--no-deps", "polyu-nginx")
+            controller.wait_for("recovery-queued")
+            controller.wait_for("recovered")
+            print("PASS: unexpected known gateway version recovered safely.", flush=True)
+
+            queue("16-1", healthy)
+            controller.wait_for("observing")
+            controller.fail_public = True
+            for _ in range(3):
+                tx = controller.state()["tx"]
+                controller.acknowledge(tx["id"], tx["fingerprint"], "passed")
+                controller.advance_time(next_probe=0)
+                controller.wait_for("observing")
+                check(controller.state()["tx"]["last_probe"]["public"] == "injected-host-public-dns-failure",
+                      "public outage was not recorded")
+            controller.advance_time(next_probe=0, since=release.time.time() - release.OBSERVATION_LIMIT - 1)
+            controller.wait_for("frozen")
+            controller.owned(controller.inventory(), healthy, exact=True)
+            print("PASS: isolated host public DNS failure preserved the running candidate and froze promotion at the deadline.", flush=True)
+            controller.fail_public = False
+            controller.roll(baseline, healthy)
+            controller.wait_healthy()
+
+            queue("17-1", healthy)
+            controller.wait_for("observing")
+            controller.advance_time(next_probe=0, since=release.time.time() - release.EXTERNAL_WAIT - 1)
+            controller.wait_for("frozen")
+            controller.owned(controller.inventory(), healthy, exact=True)
+            print("PASS: missing Actions evidence froze without declaring success or rolling back a healthy origin.", flush=True)
+            controller.roll(baseline, healthy)
+            controller.wait_healthy()
+
+            queue("18-1", candidate)
+            controller.wait_for("warming")
+            controller.wait_healthy()
+            controller.advance_time(deadline=0)
+            controller.wait_for("recovery-queued")
+            controller.failed_bundle = baseline["bundle"]
+            controller.wait_for("frozen")
+            event = next(event for event in controller.pending_alerts() if event["id"] == "18-1")
+            check(event["reason"] == "recovering-failed:injected-app-roll-failure", "recovery failure did not become a durable alert")
+            controller.failed_bundle = None
+            controller.roll(baseline, candidate)
+            controller.wait_healthy()
+            print("PASS: failed recovery froze the incident and retained the pending alert across ticks.", flush=True)
+
+            queue("19-1", healthy)
+            tx = controller.wait_for("observing")
+            controller.acknowledge(tx["id"], tx["fingerprint"], "passed")
+            controller.advance_time(next_probe=0, since=release.time.time() - release.OBSERVE - 1)
+            controller.wait_for("verified")
+            check(controller.config(root) == controller.config(controller.bundle_directory / healthy["bundle"]),
+                  "standard operations compose diverges from the verified bundle")
+            controller.verify_runtime_config(root)
+            controller.env_file.write_text("RAG_NEWS_ENABLED=false\n")
+            current = controller.state()["current"]
+            try:
+                controller.checked_bundle(current)
+            except release.ReleaseError as exc:
+                check(str(exc) == "production-configuration-changed", "wrong env drift reason")
+            else:
+                raise RuntimeError("unvalidated env was accepted")
+            try:
+                controller.baseline(healthy["source"], "fixture", "drill", "11-1", "20-1", tx["fingerprint"])
+            except release.ReleaseError as exc:
+                check(str(exc) == "runtime-compose-config-mismatch", "runtime drift was not identified")
+            else:
+                raise RuntimeError("env revalidation accepted a configuration not loaded by the running app")
+            controller.compose(root, "up", "-d", "--no-deps", "--force-recreate", "polyu-app")
+            controller.wait_healthy()
+            controller.baseline(healthy["source"], "fixture", "drill", "11-1", "20-1", tx["fingerprint"])
+            refreshed = controller.state()["current"]
+            controller.checked_bundle(refreshed)
+            check(not refreshed["news"], "news probe did not follow the revalidated environment")
+            print("PASS: guarded promotion kept standard Compose compatible, env drift blocked releases and re-enrolled after verification.", flush=True)
+        finally:
+            if (root / release.FILES[0]).exists():
+                controller.compose(root, "down", "--remove-orphans", timeout=120)
+            for tag in (base_tag, broken_tag, healthy_tag):
+                subprocess.run(["docker", "image", "rm", tag], capture_output=True, timeout=30)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[1] == "--recover":
+        root = Path(sys.argv[2])
+        project = sys.argv[3]
+        check(root.name.startswith("polyu-guard-drill-") and re.fullmatch(r"polyu-release-drill-[a-f0-9]{8}", project),
+              "invalid isolated drill project")
+        worker = Drill(root)
+        worker.project = project
+        worker.wait_for("recovered")
+    else:
+        main()

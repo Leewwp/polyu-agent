@@ -1,0 +1,259 @@
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import release
+from release import Controller, ReleaseError
+
+
+BASE = "a" * 40
+NEXT = "b" * 40
+FRONTEND = "c" * 64
+RUN = "43-1"
+
+
+class Fixture(Controller):
+    def __init__(self, root):
+        super().__init__(root)
+        self.directory.mkdir()
+        (self.directory / "results").mkdir()
+        self.current, self.candidate = [
+            {"source": version, "news": True, "images": {},
+             "inventory": {svc: version if svc in release.ROLL else BASE for svc in release.SERVICE_ORDER}}
+            for version in (BASE, NEXT)
+        ]
+        self.live = self.current["inventory"].copy()
+        self.errors = []
+        self.switches = []
+        self.now = 1000
+        self.save({**self.state(), "current": self.current, "monitor_at": self.now, "alert_test": "42-1",
+                   "alerts": {"42-1": {"id": "42-1", "synthetic": True, "confirmed": "42-1"}}})
+
+    def queue(self, phase="queued"):
+        state = self.state()
+        state["tx"] = {"id": RUN, "phase": phase, "candidate": self.candidate, "deadline": self.now + 1000}
+        self.save(state)
+
+    def inventory(self):
+        return {svc: {"id": image, "health": "healthy", "status": "running"} for svc, image in self.live.items()}
+
+    def checked_bundle(self, manifest):
+        return self.root
+
+    def verify_operations_file(self, manifest):
+        pass
+
+    def verify_runtime_config(self, bundle):
+        pass
+
+    def publish_operations(self, manifest, previous):
+        pass
+
+    def worker_ready(self):
+        return True
+
+    def promote(self, state):
+        state["current"] = state["tx"]["candidate"]
+        state["tx"]["phase"] = "verified"
+        self.save(state)
+
+    def roll(self, manifest, other=None):
+        self.owned(self.inventory(), manifest, other)
+        self.switches.append(manifest["source"])
+        self.live["polyu-mcp"] = manifest["inventory"]["polyu-mcp"]
+        if self.errors and self.errors[0] == manifest["source"]:
+            self.errors.pop(0)
+            raise ReleaseError("simulated-partial-roll")
+        self.live = manifest["inventory"].copy()
+
+    def verify_site(self, news, nonce, public=False):
+        if self.errors and self.errors[0] == ("public" if public else "origin"):
+            raise ReleaseError("simulated-network-or-business-failure")
+        return FRONTEND
+
+
+class ReleaseTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.controller = Fixture(Path(directory.name))
+
+    def tick(self, seconds=0):
+        c = self.controller
+        c.now += seconds
+        with patch.object(release.time, "time", return_value=c.now):
+            c.tick()
+        return c.state()["tx"]["phase"]
+
+    def external(self, result="passed", ident=RUN, fingerprint=FRONTEND):
+        with patch.object(release.time, "time", return_value=self.controller.now):
+            self.controller.acknowledge(ident, fingerprint, result)
+
+    def test_failed_build_never_queues_a_transaction(self):
+        c = self.controller
+        staged = c.inbox / RUN
+        staged.mkdir(parents=True)
+        (staged / "request.json").write_text(json.dumps({"source": NEXT, "build": "bad-run"}))
+        with patch.object(release.time, "time", return_value=c.now):
+            with self.assertRaisesRegex(ReleaseError, "invalid-request"):
+                c.stage(RUN, "polyu", "fixture")
+        self.assertIsNone(c.state()["tx"])
+        self.assertEqual([], c.switches)
+
+    def test_queued_release_expired_without_switch(self):
+        c = self.controller
+        c.queue()
+        self.assertEqual("aborted", self.tick(1001))
+        self.assertEqual([], c.switches)
+
+    def test_partial_roll_recovers_previous_version(self):
+        c = self.controller
+        c.queue()
+        c.errors = [NEXT]
+        self.assertEqual("recovery-queued", self.tick())
+        self.assertEqual([NEXT], c.switches)
+        self.assertEqual("recovery-warming", self.tick())
+        self.assertEqual("recovered", self.tick())
+        self.assertEqual([NEXT, BASE], c.switches)
+        self.assertEqual(c.current["inventory"], c.live)
+        self.assertEqual([NEXT], c.state()["blocked"])
+
+    def test_durable_interrupted_switch_recovers_when_worker_restarts(self):
+        c = self.controller
+        c.queue("switching")
+        c.live["polyu-mcp"] = NEXT
+        self.assertEqual("recovery-queued", self.tick())
+        self.assertEqual("recovery-warming", self.tick())
+        self.assertEqual("recovered", self.tick())
+        self.assertEqual([BASE], c.switches)
+
+    def test_wrong_known_version_restores_baseline(self):
+        c = self.controller
+        c.queue()
+        self.assertEqual("warming", self.tick())
+        c.live["polyu-nginx"] = BASE
+        self.assertEqual("recovery-queued", self.tick())
+        self.assertEqual("recovery-warming", self.tick())
+        self.assertEqual("recovered", self.tick())
+
+    def test_foreign_version_freezes_without_switching_over_it(self):
+        c = self.controller
+        c.queue()
+        c.live["polyu-app"] = "foreign"
+        self.assertEqual("frozen", self.tick())
+        self.assertEqual([], c.switches)
+        self.assertEqual("unexpected-image:polyu-app", c.pending_alerts()[0]["reason"])
+
+    def test_runner_disconnect_freezes_healthy_candidate_without_promotion_or_recovery(self):
+        c = self.controller
+        c.queue()
+        self.assertEqual("warming", self.tick())
+        self.assertEqual("observing", self.tick())
+        self.assertEqual("frozen", self.tick(release.EXTERNAL_WAIT + 1))
+        self.assertEqual([NEXT], c.switches)
+        self.assertEqual(BASE, c.state()["current"]["source"])
+
+    def test_stale_or_mismatched_external_evidence_rejected(self):
+        c = self.controller
+        c.queue()
+        self.tick()
+        self.tick()
+        for ident, fingerprint in (("55-1", FRONTEND), (RUN, "d" * 64)):
+            with self.assertRaisesRegex(ReleaseError, "stale-or-invalid"):
+                self.external(ident=ident, fingerprint=fingerprint)
+        self.external()
+        self.assertEqual("observing", self.tick(release.OBSERVE))
+        self.external()
+        self.assertEqual("promoting", self.tick(release.INTERVAL))
+        self.assertEqual("verified", self.tick())
+        self.assertEqual(NEXT, c.state()["current"]["source"])
+
+    def test_public_failure_requires_distinct_actions_corroboration(self):
+        c = self.controller
+        c.queue()
+        self.tick()
+        self.tick()
+        c.errors = ["public"]
+        for _ in range(3):
+            self.external()
+            self.assertEqual("observing", self.tick(release.INTERVAL))
+        self.external("failed")
+        self.assertEqual("observing", self.tick(release.INTERVAL))
+        self.assertEqual("observing", self.tick(release.INTERVAL))
+        self.assertEqual(1, c.state()["tx"]["public_failures"])
+        self.external("failed")
+        self.assertEqual("observing", self.tick(release.INTERVAL))
+        self.external("failed")
+        self.assertEqual("recovery-queued", self.tick(release.INTERVAL))
+        self.assertEqual("recovery-warming", self.tick())
+        c.errors.clear()
+        self.assertEqual("recovered", self.tick())
+
+    def test_recovery_failure_freezes_and_alert_can_be_claimed_once(self):
+        c = self.controller
+        c.queue()
+        c.errors = [NEXT, BASE]
+        self.assertEqual("recovery-queued", self.tick())
+        self.assertEqual("frozen", self.tick())
+        self.assertEqual([NEXT, BASE], c.switches)
+        self.assertEqual("recovering-failed:simulated-partial-roll", c.pending_alerts()[0]["reason"])
+        with patch.object(release.time, "time", return_value=c.now):
+            self.assertTrue(c.claim_alert(RUN, "43-1"))
+            self.assertFalse(c.claim_alert(RUN, "44-1"))
+        self.assertEqual(1, len(c.pending_alerts()))
+        with patch.object(release.time, "time", return_value=c.now + release.ALERT_LEASE):
+            self.assertTrue(c.claim_alert(RUN, "44-1"))
+        with self.assertRaisesRegex(ReleaseError, "invalid-alert-confirmation"):
+            c.confirm_alert(RUN, "43-1")
+        c.confirm_alert(RUN, "44-1")
+        self.assertEqual([], c.pending_alerts())
+        self.assertFalse(c.claim_alert(RUN, "45-1"))
+
+    def test_interrupted_recovery_is_not_repeated(self):
+        c = self.controller
+        c.queue("recovering")
+        self.assertEqual("frozen", self.tick())
+        self.assertEqual([], c.switches)
+
+    def test_compatibility_failure_blocks_staging(self):
+        c = self.controller
+        staged = c.inbox / RUN
+        staged.mkdir(parents=True)
+        c.current["compatibility"] = "compatible"
+        c.save({**c.state(), "current": c.current})
+        (staged / "request.json").write_text(json.dumps({
+            "source": NEXT, "previous": BASE, "controller": c.version, "build": "42-1",
+            "compatibility": "new-database-format", "audit": "verified",
+        }))
+        with patch.object(release.time, "time", return_value=c.now):
+            with self.assertRaisesRegex(ReleaseError, "invalid-request"):
+                c.stage(RUN, "polyu", "fixture")
+        self.assertIsNone(c.state()["tx"])
+
+    def test_no_fresh_monitor_prevents_even_queued_switch(self):
+        c = self.controller
+        c.queue()
+        state = c.state()
+        state["monitor_at"] = None
+        c.save(state)
+        self.assertEqual("aborted", self.tick())
+        self.assertEqual("release-monitor-not-ready", c.state()["tx"]["reason"])
+        self.assertEqual([], c.switches)
+
+    def test_docker_commands_share_the_timers_absolute_budget(self):
+        c = self.controller
+        c.tick_deadline = 105
+        with patch.object(release.time, "monotonic", side_effect=[104, 106]):
+            with patch.object(release.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"ok")) as command:
+                self.assertEqual("ok", c.command(["docker", "ps"], timeout=30))
+                self.assertEqual(1, command.call_args.kwargs["timeout"])
+                with self.assertRaisesRegex(ReleaseError, "tick-budget-exhausted"):
+                    c.command(["docker", "ps"], timeout=30)
+                command.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

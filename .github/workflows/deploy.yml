@@ -1,15 +1,6 @@
-# 生产部署链（2026-09-09）
-#
-# 链路：push main（代码/部署物变更）→ CI 前置门（backend/frontend 质量门，2026-09-17 T24 加）
-#       → 构建四镜像（backend / frontend / es-ik / mcp，#164 增第四镜像）推 GHCR →
-#       scp compose+建表 SQL 到部署机 /opt/polyu → SSH 拉镜像滚动重启（先起 mcp 探活再滚动 app）。
-# 与薄层二开纪律对齐：上游无 deploy 产物，本文件整体为我方方案，上游跟进时可整体让位。
-#
-# 密钥面（一次性配置，仓库 Settings → Secrets and variables → Actions）：
-#   DEPLOY_HOST / DEPLOY_USER / DEPLOY_KEY —— 部署机 SSH 地址 / 用户 / 专用私钥全文
-#   （polyu-prod.env 不经 CI：部署方按 deploy/.env.example 填值后 scp，见 deploy/README.md）
-# 拉取鉴权：服务器不存任何长期 GitHub 凭据，每次部署用临时 GITHUB_TOKEN 登录 GHCR 拉完即 logout。
+# Production image preparation and explicit guarded release. See resources/release/README.md.
 name: deploy
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('deploy {0} {1}', inputs.operation, inputs.target || inputs.previous || github.sha) || format('deploy {0} {1}', github.event_name, github.sha) }}
 
 on:
   push:
@@ -26,53 +17,131 @@ on:
       - "agent/**"
       - "bootstrap/**"
       - "mcp-server/**"
-      - "frontend/src/**"
-      - "frontend/package.json"
-      - "frontend/package-lock.json"
-      - "frontend/vite.config.*"
-      - "frontend/tailwind.config.cjs"
-      - "frontend/postcss.config.cjs"
+      - "frontend/**"
+      - ".dockerignore"
+      - "resources/format/**"
+      - ".github/workflows/deploy.yml"
+      - "resources/release/**"
       - "deploy/**"
+      - "!deploy/README.md"
       - "resources/docker/polyu-es-stack-9.4.2.Dockerfile"
       - "resources/docker/elasticsearch-analysis-ik-9.4.2.zip"
       - "resources/database/schema_pg.sql"
       - "resources/database/init_data_pg.sql"
+  pull_request:
+    paths:
+      - ".github/workflows/deploy.yml"
+      - "resources/release/**"
+      - "deploy/polyu-prod.compose.yaml"
+  schedule:
+    - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
+    inputs:
+      alert_run:
+        description: "Optional incident ID and workflow attempt for alert reconciliation (for example 12345-1)"
+        type: string
+      operation:
+        description: "Build, inspect, install the host guard, enroll, test alert, release, or authorize a repair"
+        type: choice
+        required: true
+        default: build
+        options: [build, legacy, inspect, install, enroll, monitor, alert-test, alert-ack, release, repair]
+      previous:
+        description: "Full SHA of the currently verified deployment (enroll, release, repair)"
+        type: string
+      target:
+        description: "Full SHA of the reviewed main commit (release, repair)"
+        type: string
+      build_run:
+        description: "Successful deployment or image build run ID (enroll, release)"
+        type: string
+      compatibility:
+        description: "Approved database and ES data compatibility identifier (enroll, release)"
+        type: string
 
 concurrency:
-  group: deploy-production
+  group: deploy-production-${{ github.event_name == 'schedule' && 'monitor' || github.event_name == 'workflow_dispatch' && inputs.operation != 'build' && inputs.operation != 'legacy' && 'commands' || github.sha }}
   cancel-in-progress: false
 
 env:
   REGISTRY: ghcr.io
 
+permissions:
+  contents: read
+
 jobs:
+  release-guard-check:
+    if: github.event_name == 'pull_request' || github.event_name == 'push' || (inputs.operation == 'build' || inputs.operation == 'legacy')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: |
+          python3 -B -m unittest discover -s resources/release -p 'test_*.py'
+          for file in resources/release/*.sh; do bash -n "$file"; done
+      - if: github.event_name == 'pull_request'
+        run: bash resources/release/docker-drill.sh
+
   meta:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (inputs.operation == 'build' || inputs.operation == 'legacy'))
     runs-on: ubuntu-latest
     outputs:
       owner: ${{ steps.lo.outputs.owner }}
       tag: ${{ steps.lo.outputs.tag }}
+      legacy: ${{ steps.lo.outputs.legacy }}
+      short: ${{ steps.lo.outputs.short }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - id: lo
+        env:
+          BEFORE: ${{ github.event.before }}
+          ENABLED: ${{ vars.POLYU_GUARDED_RELEASE }}
+          OPERATION: ${{ inputs.operation }}
         run: |
+          legacy=false
+          if [ "$OPERATION" = legacy ]; then
+            if [ "$ENABLED" = enabled ]; then
+              echo "::error::Legacy deploy is disabled when guarded release is enabled."
+              exit 1
+            fi
+            legacy=true
+          elif [ "$GITHUB_EVENT_NAME" = push ] && [ "$ENABLED" != enabled ]; then
+            if git diff --quiet "$BEFORE" "$GITHUB_SHA" -- \
+                pom.xml lombok.config .mvn mvnw framework infra-ai system rag agent bootstrap mcp-server \
+                frontend/src frontend/public frontend/index.html 'frontend/tsconfig*.json' frontend/components.json \
+                .dockerignore resources/format frontend/package.json frontend/package-lock.json 'frontend/vite.config.*' \
+                frontend/tailwind.config.cjs frontend/postcss.config.cjs deploy ':(exclude)deploy/README.md' \
+                resources/docker/polyu-es-stack-9.4.2.Dockerfile resources/docker/elasticsearch-analysis-ik-9.4.2.zip \
+                resources/database/schema_pg.sql resources/database/init_data_pg.sql; then
+              legacy=false
+            else
+              [ "$?" = 1 ]
+              legacy=true
+            fi
+          fi
+          echo "legacy=$legacy" >> "$GITHUB_OUTPUT"
           echo "owner=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
-          echo "tag=${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+          echo "tag=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          echo "short=${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
 
-  # CI 前置门（T24 维护者批「CI 纳入 deploy 前置」，2026-09-16）：
-  # 以 reusable workflow 复用 backend/frontend 两个测试门——任一红则 deploy 不滚动。
-  # 先修红后加门的时序约束已在 T24 首笔完成（四 job 全绿后才落本门）。
-  # secrets: inherit 使 dependency-audit 的 OSSINDEX_* 凭据透传进被调工作流。
   ci-backend:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (inputs.operation == 'build' || inputs.operation == 'legacy'))
     uses: ./.github/workflows/backend.yml
     secrets: inherit
 
   ci-frontend:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (inputs.operation == 'build' || inputs.operation == 'legacy'))
     uses: ./.github/workflows/frontend.yml
     secrets: inherit
 
   build:
     runs-on: ubuntu-latest
-    needs: meta
+    needs: [meta, ci-backend, ci-frontend, release-guard-check]
     timeout-minutes: ${{ matrix.timeout }}
     permissions:
       contents: read
@@ -98,8 +167,6 @@ jobs:
             dockerfile: deploy/mcp.Dockerfile
             timeout: 30
     steps:
-      # action 全部按 commit-SHA 钉版（appleboy 两 action 持 DEPLOY_KEY
-      # 私钥为最高优先，其余顺手同改，防 tag 漂移投毒）
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
@@ -107,7 +174,8 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+      - id: image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.dockerfile }}
@@ -115,11 +183,49 @@ jobs:
           push: true
           tags: |
             ${{ env.REGISTRY }}/${{ needs.meta.outputs.owner }}/polyu-agent-${{ matrix.name }}:${{ needs.meta.outputs.tag }}
-            ${{ env.REGISTRY }}/${{ needs.meta.outputs.owner }}/polyu-agent-${{ matrix.name }}:latest
+            ${{ needs.meta.outputs.legacy == 'true' && format('{0}/{1}/polyu-agent-{2}:{3}', env.REGISTRY, needs.meta.outputs.owner, matrix.name, needs.meta.outputs.short) || '' }}
+            ${{ needs.meta.outputs.legacy == 'true' && format('{0}/{1}/polyu-agent-{2}:latest', env.REGISTRY, needs.meta.outputs.owner, matrix.name) || '' }}
+          labels: org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,scope=${{ matrix.name }},mode=max
 
-  deploy:
+      - name: Record immutable image digest
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: printf '%s\n' "$DIGEST" > digest
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-digest-${{ github.run_attempt }}-${{ matrix.name }}
+          path: digest
+          if-no-files-found: error
+
+  build-summary:
+    needs: [meta, build]
+    runs-on: ubuntu-latest
+    steps:
+      - if: needs.meta.outputs.legacy == 'true'
+        run: echo "Images prepared for legacy deployment of $GITHUB_SHA." >> "$GITHUB_STEP_SUMMARY"
+      - if: needs.meta.outputs.legacy != 'true'
+        run: echo "Images prepared for $GITHUB_SHA. Guarded production requires a release dispatch using build run $GITHUB_RUN_ID." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Record audit configuration for this successful build
+        env:
+          AUDIT_CONFIGURED: ${{ secrets.OSSINDEX_USERNAME != '' && secrets.OSSINDEX_TOKEN != '' }}
+        run: |
+          if [ "$AUDIT_CONFIGURED" = true ]; then
+            echo verified > audit
+          else
+            echo skipped > audit
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-audit-${{ github.run_attempt }}
+          path: audit
+          if-no-files-found: error
+
+  legacy-deploy:
+    if: needs.meta.outputs.legacy == 'true'
+    concurrency: deploy-production
     runs-on: ubuntu-latest
     needs: [meta, build, ci-backend, ci-frontend]
     timeout-minutes: 30
@@ -129,10 +235,19 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      # 两个 scp 分开走：strip_components 按源路径深度分别剥层（compose 剥 1 层、database/*.sql 剥 2 层），
-      # 统一落位 /opt/polyu/{polyu-prod.compose.yaml,schema_pg.sql,init_data_pg.sql} 与 compose 挂载一致。
-      # 注意（2026-09-09 首启实测）：单步 strip 1 会把 SQL 落进 database/ 子目录，挂载点被 Docker
-      # 自动建成空目录，PG 首启 0 表 → 应用 CREATE INDEX 撞"表不存在"起不来。
+      - name: Refuse legacy changes after guarded enrollment
+        uses: appleboy/ssh-action@029f5b4aeeeb58fdfe1410a5d17f967dacf36262 # v1.0.3
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_KEY }}
+          script: |
+            if [ -f /opt/polyu/release-state/control.json ] && ! /usr/bin/python3 -c \
+              'import json, sys; sys.exit(json.load(open("/opt/polyu/release-state/control.json"))["current"] is not None)'; then
+              echo "Guarded host state exists. Use a guarded release dispatch."
+              exit 1
+            fi
+
       - name: Scp compose
         uses: appleboy/scp-action@917f8b81dfc1ccd331fef9e2d61bdc6c8be94634 # v0.1.7
         with:
@@ -158,7 +273,7 @@ jobs:
         env:
           GHCR_USER: ${{ needs.meta.outputs.owner }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          IMG_TAG: ${{ needs.meta.outputs.tag }}
+          IMG_TAG: ${{ needs.meta.outputs.short }}
         with:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
@@ -210,8 +325,57 @@ jobs:
             docker logout ${{ env.REGISTRY }}
             docker compose --env-file polyu-prod.env -f polyu-prod.compose.yaml ps
 
-  # 镜像漏洞扫描：三个生产镜像 push 后扫 HIGH/CRITICAL（ignore-unfixed），
-  # 先报告不阻断——基线摸底后再议阻断阈值。漏洞处置走依赖升级票，不在部署链临时加锁。
+  production:
+    concurrency: deploy-production
+    if: github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && inputs.operation != 'build' && inputs.operation != 'legacy') || (github.event_name == 'schedule' && vars.POLYU_GUARDED_MONITOR == 'enabled'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    environment: production
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+    steps:
+      - name: Require opt-in before production switching
+        if: inputs.operation == 'release'
+        env:
+          ENABLED: ${{ vars.POLYU_GUARDED_RELEASE }}
+          MONITOR_ENABLED: ${{ vars.POLYU_GUARDED_MONITOR }}
+        run: |
+          if [ "$ENABLED" != enabled ] || [ "$MONITOR_ENABLED" != enabled ]; then
+            echo "::error::Guarded deployment and scheduled incident monitoring must be enabled."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Run release command
+        id: guard
+        env:
+          OPERATION: ${{ github.event_name == 'schedule' && 'monitor' || inputs.operation }}
+          ALERT_RUN: ${{ inputs.alert_run }}
+          PREVIOUS: ${{ inputs.previous }}
+          TARGET: ${{ inputs.target }}
+          BUILD_RUN: ${{ inputs.build_run }}
+          COMPATIBILITY: ${{ inputs.compatibility }}
+          MONITOR_ENABLED: ${{ vars.POLYU_GUARDED_MONITOR }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_KEY: ${{ secrets.DEPLOY_KEY }}
+          DEPLOY_HOST_FINGERPRINT: ${{ secrets.DEPLOY_HOST_FINGERPRINT }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash resources/release/actions.sh
+      - name: Emit guarded release incident
+        if: ${{ !cancelled() && steps.guard.outputs.incident != '' }}
+        env:
+          INCIDENT: ${{ steps.guard.outputs.incident }}
+        run: |
+          printf 'PolyUGuide incident receipt %s\n' "$INCIDENT"
+          echo "::error::PolyUGuide guarded release incident $INCIDENT. See the job summary and host release state."
+          exit 1
+
+  # Report fixable HIGH/CRITICAL vulnerabilities in all prepared images.
   image-scan:
     runs-on: ubuntu-latest
     needs: [meta, build]
