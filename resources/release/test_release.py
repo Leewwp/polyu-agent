@@ -43,13 +43,13 @@ class Fixture(Controller):
     def checked_bundle(self, manifest):
         return self.root
 
-    def verify_operations_file(self, manifest):
+    def verify_operations_file(self, *known):
         pass
 
     def verify_runtime_config(self, bundle):
         pass
 
-    def publish_operations(self, manifest, previous):
+    def publish_operations(self, manifest, *previous):
         pass
 
     def worker_ready(self):
@@ -226,12 +226,36 @@ class ReleaseTest(unittest.TestCase):
         c.save({**c.state(), "current": c.current})
         (staged / "request.json").write_text(json.dumps({
             "source": NEXT, "previous": BASE, "controller": c.version, "build": "42-1",
-            "compatibility": "new-database-format", "audit": "verified",
+            "compatibility": "new-database-format", "audit": "skipped",
         }))
         with patch.object(release.time, "time", return_value=c.now):
             with self.assertRaisesRegex(ReleaseError, "invalid-request"):
                 c.stage(RUN, "polyu", "fixture")
         self.assertIsNone(c.state()["tx"])
+
+    def test_failed_promotion_recovers_owned_candidate_on_new_tick(self):
+        c = self.controller
+        c.queue("promoting")
+        c.live = c.candidate["inventory"].copy()
+        with patch.object(c, "promote", side_effect=ReleaseError("runtime-compose-config-mismatch")):
+            self.assertEqual("recovery-queued", self.tick())
+        self.assertEqual("promotion-failed:runtime-compose-config-mismatch", c.state()["tx"]["reason"])
+        self.assertEqual([], c.switches)
+        self.assertEqual("recovery-warming", self.tick())
+        self.assertEqual("recovered", self.tick())
+        self.assertEqual([BASE], c.switches)
+        self.assertEqual(BASE, c.state()["current"]["source"])
+
+    def test_failed_promotion_cannot_recover_over_an_unknown_image(self):
+        c = self.controller
+        c.queue("promoting")
+        c.live = c.candidate["inventory"].copy()
+        c.live["polyu-app"] = "foreign"
+        with patch.object(c, "promote", side_effect=release.VersionError("unexpected-image:polyu-app")):
+            self.assertEqual("recovery-queued", self.tick())
+        self.assertEqual("frozen", self.tick())
+        self.assertEqual("recovering-failed:unexpected-image:polyu-app", c.state()["tx"]["reason"])
+        self.assertEqual([], c.switches)
 
     def test_no_fresh_monitor_prevents_even_queued_switch(self):
         c = self.controller

@@ -8,9 +8,10 @@ run="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
 [[ "$DEPLOY_HOST" =~ ^[A-Za-z0-9.-]+$ && "$DEPLOY_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]
 [[ "$DEPLOY_HOST_FINGERPRINT" =~ ^SHA256:[A-Za-z0-9+/]{43}$ ]]
 [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
-owner=${GITHUB_REPOSITORY_OWNER,,}
+owner=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | LC_ALL=C tr '[:upper:]' '[:lower:]')
 inbox="$root/.release-inbox/$run"
-program='/usr/bin/python3 -B /usr/local/lib/polyu-release/current/release.py'
+program='/usr/bin/python3 -B /opt/polyu/.release-controller/current/release.py'
+timer='export XDG_RUNTIME_DIR=/run/user/$(id -u); systemctl --user is-enabled --quiet polyu-release.timer && systemctl --user is-active --quiet polyu-release.timer'
 local_tmp=$(mktemp -d)
 trap 'rm -rf -- "$local_tmp"' EXIT
 printf '%s\n' "$DEPLOY_KEY" > "$local_tmp/key"
@@ -142,12 +143,12 @@ PY
     install)
         github_main
         upload resources/release/install.sh resources/release/release.py resources/release/probe.py
-        connect "sudo -n bash $inbox/install.sh $run $DEPLOY_USER"
+        connect "/usr/bin/bash $inbox/install.sh $run"
         ;;
     enroll)
         github_main
         [[ "$PREVIOUS" =~ ^[0-9a-f]{40}$ && "$COMPATIBILITY" =~ ^[A-Za-z0-9-]{1,64}$ && "$BUILD_RUN" =~ ^[1-9][0-9]{0,18}$ ]]
-        before=$(connect "systemctl is-active --quiet polyu-release.timer && $program inspect")
+        before=$(connect "$timer && $program inspect")
         if jq -e '.current == null' <<<"$before" >/dev/null; then
             validate_build "$PREVIOUS"
             deployed_legacy
@@ -156,8 +157,12 @@ PY
             workflow=$(jq -er '.current.build' <<<"$before")
             [[ "$workflow" =~ ^[1-9][0-9]{0,18}-[1-9][0-9]{0,5}$ && ${workflow%-*} == "$BUILD_RUN" ]]
         fi
+        jq '{all_healthy,origin_error,public_error,public_matches_origin}' <<<"$before"
         fingerprint=$(jq -er '.fingerprint' <<<"$before")
-        public_probe "$run" "$fingerprint" "$(jq -r '.news' <<<"$before")"
+        if ! public_probe "$run" "$fingerprint" "$(jq -r '.news' <<<"$before")"; then
+            echo '::error::The Actions public probe did not confirm the host origin. Review the host and Actions probe results above.'
+            exit 1
+        fi
         connect "$program enroll $PREVIOUS $owner $COMPATIBILITY $workflow $run $fingerprint"
         ;;
     alert-test)
@@ -172,7 +177,7 @@ PY
     monitor)
         [[ "$MONITOR_ENABLED" == enabled ]]
         reconcile_incidents true
-        connect "systemctl is-active --quiet polyu-release.timer && $program worker-check && $program monitor-beat"
+        connect "$timer && $program worker-check && $program monitor-beat"
         ;;
     repair)
         github_main
@@ -189,6 +194,11 @@ PY
             echo "::error::The full release range changes database or ES/IK inputs. Use the supervised maintenance path."
             exit 1
         }
+        git diff --quiet "$PREVIOUS" "$TARGET" -- pom.xml ':(glob)**/pom.xml' mvnw mvnw.cmd .mvn \
+            ':(glob)**/.mvn/**' .github/workflows/backend.yml deploy/backend.Dockerfile deploy/mcp.Dockerfile .dockerignore || {
+            echo "::error::The full release range changes Maven build or audit inputs. Use the supervised maintenance path."
+            exit 1
+        }
         validate_build "$TARGET"
         mkdir "$local_tmp/digests"
         gh run download "$BUILD_RUN" --repo "$GITHUB_REPOSITORY" --dir "$local_tmp/digests" \
@@ -196,18 +206,11 @@ PY
         gh run download "$BUILD_RUN" --repo "$GITHUB_REPOSITORY" --dir "$local_tmp/digests" \
             --name "release-audit-$build_attempt"
         case $(< "$local_tmp/digests/audit") in
-            verified|true) audit=verified ;;
-            skipped|false)
-                audit=skipped
-                git diff --quiet "$PREVIOUS" "$TARGET" -- pom.xml ':(glob)**/pom.xml' mvnw mvnw.cmd .mvn \
-                    ':(glob)**/.mvn/**' .github/workflows/backend.yml deploy/backend.Dockerfile deploy/mcp.Dockerfile .dockerignore || {
-                    echo "::error::OSS Index audit was skipped and the release range changes Maven build or audit inputs."
-                    exit 1
-                }
-                echo 'OSS Index audit skipped. Maven build and audit inputs match the previous verified version.' >> "$GITHUB_STEP_SUMMARY"
-                ;;
+            configured|verified|true) audit=configured-unconfirmed ;;
+            skipped|false) audit=skipped ;;
             *) echo "::error::Unknown dependency audit evidence."; exit 1 ;;
         esac
+        printf 'OSS Index audit evidence: `%s`. Maven build and audit inputs match the previous verified version.\n' "$audit" >> "$GITHUB_STEP_SUMMARY"
         images='{}'
         for item in backend:polyu-app frontend:polyu-nginx mcp:polyu-mcp es-ik:polyu-es; do
             image=${item%:*}
@@ -223,7 +226,7 @@ PY
             > "$local_tmp/request.json"
         upload deploy/polyu-prod.compose.yaml resources/database/schema_pg.sql resources/database/init_data_pg.sql "$local_tmp/request.json"
         github_main
-        printf '%s\n' "$GH_TOKEN" | connect "systemctl is-active --quiet polyu-release.timer && $program submit $run $owner"
+        printf '%s\n' "$GH_TOKEN" | connect "$timer && $program submit $run $owner"
         end=$((SECONDS + 2160))
         for (( step=0; SECONDS < end; step++ )); do
             if cargo=$(connect "$program status $run"); then

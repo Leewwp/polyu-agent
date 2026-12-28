@@ -214,11 +214,15 @@ class Controller:
             "path": [str(bundle / FILES[0]), str(bundle / "images.json")], "project_directory": str(self.root),
         }]})
 
-    def verify_operations_file(self, current):
+    def verify_operations_file(self, *known):
         path = self.root / FILES[0]
-        bundle = self.bundle_directory / current["bundle"]
-        configured = self.operations_file(bundle) if current.get("operations_managed") else (bundle / FILES[0]).read_bytes()
-        fail("production-compose-changed", path.read_bytes() == configured)
+        actual = path.read_bytes()
+        for manifest in known:
+            bundle = self.bundle_directory / manifest["bundle"]
+            configured = self.operations_file(bundle) if manifest.get("operations_managed") else (bundle / FILES[0]).read_bytes()
+            if actual == configured:
+                return
+        raise ReleaseError("production-compose-changed")
 
     def verify_runtime_config(self, bundle):
         expected = dict(line.split() for line in self.compose(bundle, "config", "--hash", "*").splitlines())
@@ -311,7 +315,8 @@ class Controller:
         self.verify_runtime_config(self.root)
         news = self.news(cfg)
         fingerprint = self.verify_site(news, ident)
-        fail("baseline-public-fingerprint-mismatch", self.verify_site(news, ident, public=True) == fingerprint == external)
+        fail("baseline-host-public-fingerprint-mismatch", self.verify_site(news, ident, public=True) == fingerprint)
+        fail("baseline-actions-fingerprint-mismatch", fingerprint == external)
         fail("production-configuration-changed", self.env_pin() == config_pin)
         if current:
             current.update(news=news, env_pin=config_pin, controller=self.version)
@@ -339,7 +344,7 @@ class Controller:
         fail("release-in-progress", not state["tx"] or state["tx"]["phase"] not in ACTIVE)
         fail("invalid-request", valid(registry_user, r"[a-z0-9][a-z0-9-]*") and token
              and valid(request.get("source"), SHA) and valid(request.get("build"), RUN)
-             and request.get("audit") in ("verified", "skipped")
+             and request.get("audit") in ("configured-unconfirmed", "skipped")
              and request.get("previous") == current["source"] and request["source"] != current["source"]
              and request.get("compatibility") == current["compatibility"] and request.get("controller") == self.version
              and ident != (state["tx"] or {}).get("id"))
@@ -386,11 +391,9 @@ class Controller:
              and all(candidate_cfg["services"][svc] == old_cfg["services"][svc]
                      for svc in old_cfg["services"] if svc not in ROLL))
         for svc in ROLL:
-            old = old_cfg["services"][svc]
-            new = candidate_cfg["services"][svc]
-            fail(f"compose-service-topology-change:{svc}", all(old.get(key) == new.get(key) for key in
-                 ("volumes", "configs", "secrets", "networks", "network_mode", "ports", "privileged",
-                  "cap_add", "devices", "pid", "ipc", "security_opt", "userns_mode", "cgroup")))
+            old = {key: value for key, value in old_cfg["services"][svc].items() if key != "image"}
+            new = {key: value for key, value in candidate_cfg["services"][svc].items() if key != "image"}
+            fail(f"compose-service-topology-change:{svc}", old == new)
         pinned = {**current["inventory"], **{svc: images[svc]["id"] for svc in IMAGES}}
         candidate = self.manifest(bundle, request, images, pinned, self.news(candidate_cfg))
         candidate["operations_managed"] = True
@@ -477,6 +480,7 @@ class Controller:
                 self.queue_recovery(state, "interrupted-switch")
                 return
             if phase == "recovery-queued":
+                self.verify_operations_file(current, candidate)
                 tx["phase"] = "recovering"
                 self.save(state)
                 self.roll(current, candidate)
@@ -503,7 +507,7 @@ class Controller:
             if recovering:
                 if not local_error and not public_error:
                     self.verify_runtime_config(self.checked_bundle(current))
-                    self.publish_operations(current, current)
+                    self.publish_operations(current, current, candidate)
                     current["operations_managed"] = True
                     if candidate["source"] not in state["blocked"]:
                         state["blocked"].append(candidate["source"])
@@ -532,8 +536,10 @@ class Controller:
                 else:
                     tx.update(phase="aborted", reason=reason)
                     self.save(state)
-            elif tx["phase"] in ("recovery-queued", "recovering", "recovery-warming", "promoting"):
+            elif tx["phase"] in ("recovery-queued", "recovering", "recovery-warming"):
                 self.freeze(state, tx["phase"] + "-failed:" + reason)
+            elif tx["phase"] == "promoting":
+                self.queue_recovery(state, "promotion-failed:" + reason)
             else:
                 self.queue_recovery(state, reason)
 
@@ -595,16 +601,13 @@ class Controller:
         if (self.root / FILES[0]).read_bytes() != self.operations_file(bundle):
             fail("promotion-evidence-expired", time.time() <= tx["promotion_deadline"])
         self.publish_operations(candidate, state["current"])
-        state["current"] = candidate
-        state["repair"] = None
-        tx["phase"] = "verified"
-        self.save(state)
+        self.save({**state, "current": candidate, "repair": None, "tx": {**tx, "phase": "verified"}})
 
-    def publish_operations(self, manifest, previous):
+    def publish_operations(self, manifest, *previous):
         path = self.root / FILES[0]
         operations = self.operations_file(self.bundle_directory / manifest["bundle"])
         if path.read_bytes() != operations:
-            self.verify_operations_file(previous)
+            self.verify_operations_file(*previous)
             write_bytes(path, operations)
 
     def monitor_ready(self, state):

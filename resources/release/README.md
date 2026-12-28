@@ -2,13 +2,13 @@
 
 `deploy` 工作流在 main 的发布输入变化时构建镜像。构建结果包含四个 GHCR 摘要和依赖审计是否执行的记录，保护发布复用指定构建。路径覆盖 `frontend/public/`、`frontend/index.html`、前端构建配置、`.dockerignore` 和 `resources/format/`。手动工作流名称显示 `deploy <operation> <SHA>`。
 
-`POLYU_GUARDED_RELEASE` 未设为 `enabled` 时，产品部署输入变化沿既有发布链滚动，`operation=legacy` 也可手动触发。仅改发布护栏、发布工作流或运维说明的提交不会滚动旧链。服务器登记保护基线后，旧链拒绝写入。启用变量后，main 推送准备镜像，受信发布方在核对主线头、必需检查和上次已验证版本到目标的全部差异后执行 `release`。代码签收和独立验收由发布方提供。
+`POLYU_GUARDED_RELEASE` 未设为 `enabled` 时，产品部署输入变化沿既有发布链滚动，`operation=legacy` 也可手动触发。旧链在取得部署并发锁后核对当前 main，过期构建在 SSH 操作前退出。仅改发布护栏、发布工作流或运维说明的提交不会滚动旧链。服务器登记保护基线后，旧链拒绝写入。启用变量后，main 推送准备镜像，受信发布方在核对主线头、必需检查和上次已验证版本到目标的全部差异后执行 `release`。代码签收和独立验收由发布方提供。
 
 ## 上线前预检与启用
 
 1. 确认旧发布已完成，准备当前在线版本的完整 SHA 及对应成功 deploy run ID。设置 Actions 的 `production` 环境及 main 分支限制，确保已授权的定时作业可运行。沿用 `DEPLOY_HOST`、`DEPLOY_USER`、`DEPLOY_KEY`，并把通过可信渠道确认的 SSH 主机公钥指纹保存为 `DEPLOY_HOST_FINGERPRINT`。
 2. 执行 `operation=inspect`。首次安装前也可运行，只读检查会返回已运行镜像、Compose 镜像引用、文件指纹及原站和公网探针结果。宿主需要 Linux systemd、Python 3.9+、支持 Compose `include` 的 Docker Compose、curl 和 flock。生产 env 权限为 `0600`。
-3. 执行 `operation=install`。部署用户以免交互 sudo 安装宿主程序和 systemd timer。状态目录仅部署用户可读写。安装可重复，活动发布期间拒绝升级。发布请求核对新旧程序的指纹，修改控制器后需重新安装。
+3. 执行 `operation=install`。程序和 systemd 用户 timer 由现有部署账户安装及运行。安装会检查该账户的 linger，必要时先尝试由账户自身启用，或使用现有权限执行固定的 `/usr/bin/loginctl` 命令。若宿主已有同名系统 timer，应先由运维停用。状态目录仅部署用户可读写。活动发布期间拒绝升级，修改控制器后需重新安装。
 4. 完成隔离恢复演练后执行 `operation=enroll`，传入 `previous`、`build_run` 和已审批的 `compatibility` 标识。登记核对历史 run 的实际滚动步骤、四个运行镜像、九个常驻容器的 Compose 配置及站点探针。兼容性标识对应批准的现行数据库和 ES 数据格式。
 5. 设 `POLYU_GUARDED_MONITOR=enabled` 开启每 15 分钟的 GitHub 对账。执行 `operation=alert-test` 生成合成事件，预期该 run 在 `Emit guarded release incident` 步骤失败。调度巡检、`operation=monitor` 和发布前对账会自动核对同一 run/attempt 的告警步骤。`operation=monitor` 可立即执行与定时任务相同的核验；也可用 `operation=alert-ack` 重试事件对账。`inspect` 返回 worker、监控及合成告警的核验状态。GitHub 中的告警记录可机器确认，额外通知取决于仓库的订阅设置。
 6. 在完整证据和既定发布授权范围内设置仓库变量 `POLYU_GUARDED_RELEASE=enabled`。如登记成功但启用未完成，现有线上版本继续服务，旧发布动作会拒绝。
@@ -21,14 +21,14 @@ gh workflow run deploy --ref main -f operation=release \
   -f build_run="$SUCCESSFUL_BUILD_RUN_ID" -f compatibility="$DATABASE_COMPATIBILITY_ID"
 ```
 
-目标必须仍是 main 头，上一版 SHA 必须与服务器记录一致。依赖审计跳过时，仅当整个发布跨度内 Maven POM、wrapper、配置及相关构建和审计入口都一致才允许发布，审计记录保留 `skipped`。应核对 Actions 终态、宿主状态及健康结果。
+目标必须仍是 main 头，上一版 SHA 必须与服务器记录一致。Maven POM、wrapper、配置和相关构建或审计入口有变化时，走监督维护流程。审计配置记录为 `skipped` 或 `configured-unconfirmed`。应核对 Actions 终态、宿主状态及健康结果。
 
 ## 发布、恢复与值守
 
 - 工作流暂存 Compose 和建表 SQL，宿主先用短期 GHCR 凭据按摘要准备镜像，验证 OCI revision、现役版本、配置和上版镜像缓存，再持久化待执行事务。凭据不进入候选目录、版本清单或系统服务环境。
-- 宿主按不可变 ID 启动 MCP、应用和 nginx，MCP 就绪后重启应用。ES、PG、Redis、MinIO 和 RocketMQ 使用已验证镜像与原拓扑。保护发布拒绝整个发布范围中的数据库和 ES/IK 输入变化、基础设施 Compose 变化以及应用服务的挂载或端口等拓扑变更。SQL、磁盘迁移及数据不兼容由监督维护处理。
+- 宿主按不可变 ID 启动 MCP、应用和 nginx，MCP 就绪后重启应用。ES、PG、Redis、MinIO 和 RocketMQ 使用已验证镜像与原拓扑。保护发布在归一化 Compose 中仅允许这三个滚动服务的镜像引用变化，包含继承挂载在内的配置变化均需监督维护。SQL、磁盘迁移及数据不兼容由监督维护处理。
 - 发布端验证四个镜像、九个容器健康状态、原站 HTTPS、首页及模块脚本、匿名身份和已开启的资讯列表。Actions 从公网独立检查同一前端指纹及接口。探针只使用 GET。首次就绪后约每分钟复查至少十分钟。连续三个原站失败样本或三个由独立 Actions 样本确认的公网失败可触发恢复。单侧公网故障或缺少 Actions 证据会暂缓确认，到期冻结并发事件。
-- 状态与版本资料位于宿主 `/opt/polyu/release-state/`。systemd timer 在 Actions 退出、SSH 断开或宿主重启后处理持久事务。每轮有独立运行预算，回退意图先落盘，由下一轮执行。回退使用上一版 Compose 和本机镜像，需确认容器归属，MCP 先行。恢复成功时隔离问题 SHA 并要求指定已评审的修复 SHA。无法安全恢复时冻结并保存单条事件。GitHub 负责投递、重试并核验事件，宿主保留确认记录。
+- 状态与版本资料位于宿主 `/opt/polyu/release-state/`。启用 linger 的用户 timer 在 Actions 退出、SSH 断开或宿主重启后处理持久事务。每轮有独立运行预算，回退意图先落盘，由下一轮执行。晋级时发现运行配置不符，也在核对容器归属、运维入口和上版文件后恢复。恢复成功时隔离问题 SHA 并要求指定已评审的修复 SHA。无法安全恢复时冻结并保存单条事件。GitHub 负责投递、重试并核验事件，宿主保留确认记录。
 - 从 `/opt/polyu` 使用 `docker compose --env-file polyu-prod.env -f polyu-prod.compose.yaml`。首次确认保护版本或恢复上一版后，标准 Compose 路径原子指向已验证的配置与应用镜像，辅助容器、证书和备份仍使用原项目路径。ES 保留原引用，控制器核对其运行镜像。`inspect` 的 `current.bundle` 标明已验证清单。维护时保留所需的本机镜像和版本目录，执行 `up`、重建容器或更改部署配置前检查发布事务已结束。
 - 已恢复且当前版本重新通过检查后，`operation=repair` 绑定 `previous` 与已评审修复 `target`，再执行 `release`。故障现场仍有外来版本或服务异常时，须先在受控维护中恢复并核对已知基线。事件处理和工作流状态可查 `operation=inspect`。
 
@@ -42,4 +42,4 @@ bash resources/release/docker-drill.sh
 python3 -I -B resources/docker/check-es-plugin-compat.py
 ```
 
-Docker 演练以独立 Compose 项目和随机本机端口启动九个合成服务及 TLS。它覆盖构建拒绝、模块缺失、部分滚动、错版、单侧公网故障、Actions 断联、回退失败、标准 Compose 和 env 重验证。单测还覆盖单轮计时、交叉采样、释放租约和告警确认。
+Docker 演练以独立 Compose 项目和随机本机端口启动九个合成服务及 TLS。镜像 registry 响应由本地构建的 fixture 代替。场景覆盖构建拒绝、合法暂存、继承挂载被拦截、模块缺失、部分滚动、错版、单侧公网故障、Actions 断联、回退失败、晋级失败后恢复，以及标准 Compose 和 env 重验证。单测还覆盖单轮计时、交叉采样、释放租约和告警确认。

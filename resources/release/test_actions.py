@@ -1,0 +1,127 @@
+import json
+import os
+import subprocess
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+
+
+RELEASE = Path(__file__).resolve().parent
+
+TOOLS = r'''
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+tool = Path(sys.argv[0]).name
+args = sys.argv[1:]
+if tool == "ssh-keyscan":
+    print("fixture-host-key")
+elif tool == "ssh-keygen":
+    print("256 SHA256:" + "a" * 43)
+elif tool == "ssh":
+    if args[-1].endswith("alert-check"):
+        print("[]")
+    elif " status " in args[-1]:
+        print('{"phase":"verified"}')
+elif tool == "scp":
+    request = next(value for value in args if Path(value).name == "request.json")
+    shutil.copyfile(request, "captured-request.json")
+elif tool == "gh":
+    if args[0] == "api" and args[1].endswith("/git/ref/heads/main"):
+        print(os.environ["FIXTURE_MAIN"])
+    elif args == ["api", "repos/fixture/repo/actions/runs/42"]:
+        print(json.dumps({"path": ".github/workflows/deploy.yml", "head_branch": "main", "head_sha": os.environ["FIXTURE_BUILD"],
+                          "conclusion": "success", "event": "push", "run_attempt": 7}))
+    elif args[:3] == ["run", "download", "42"]:
+        directory = Path(args[args.index("--dir") + 1])
+        if args[-2:] == ["--pattern", "release-digest-7-*"]:
+            for name in ("backend", "frontend", "es-ik", "mcp"):
+                digest = directory / f"release-digest-7-{name}"
+                digest.mkdir()
+                (digest / "digest").write_text("sha256:" + "d" * 64 + "\n")
+        elif args[-2:] == ["--name", "release-audit-7"]:
+            (directory / "audit").write_text("verified\n")
+        else:
+            sys.exit("unexpected artifact selection")
+    else:
+        sys.exit("unexpected GitHub API call")
+'''
+
+
+class ActionsTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        (self.root / "resources").mkdir()
+        (self.root / "resources" / "release").symlink_to(RELEASE, target_is_directory=True)
+        tools = self.root / "bin"
+        tools.mkdir()
+        fixture = tools / "fixture"
+        fixture.write_text("#!/usr/bin/env python3\n" + TOOLS)
+        fixture.chmod(0o700)
+        for name in ("gh", "ssh", "scp", "ssh-keyscan", "ssh-keygen"):
+            (tools / name).symlink_to(fixture)
+        self.env = {**os.environ, "PATH": f"{tools}:{os.environ['PATH']}", "GIT_CONFIG_GLOBAL": "/dev/null",
+                    "GIT_CONFIG_SYSTEM": "/dev/null", "GITHUB_REPOSITORY": "fixture/repo", "GITHUB_REPOSITORY_OWNER": "fixture",
+                    "GITHUB_RUN_ID": "43", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REF": "refs/heads/main",
+                    "GITHUB_STEP_SUMMARY": str(self.root / "summary"), "GITHUB_OUTPUT": str(self.root / "outputs"),
+                    "DEPLOY_HOST": "deploy.invalid", "DEPLOY_USER": "fixture", "DEPLOY_KEY": "synthetic-key",
+                    "DEPLOY_HOST_FINGERPRINT": "SHA256:" + "a" * 43, "GH_TOKEN": "synthetic-token", "OPERATION": "release",
+                    "COMPATIBILITY": "fixture", "BUILD_RUN": "42"}
+        self.git("init", "-q")
+        (self.root / "pom.xml").write_text("baseline")
+        self.env["PREVIOUS"] = self.commit()
+
+    def git(self, *args):
+        return subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args],
+                              cwd=self.root, env=self.env, check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self):
+        self.git("add", "-A")
+        self.git("-c", "commit.gpgsign=false", "commit", "-qm", "release fixture")
+        return self.git("rev-parse", "HEAD")
+
+    def release(self, change, build_matches=True):
+        (self.root / change).write_text("candidate")
+        target = self.commit()
+        env = {**self.env, "GITHUB_SHA": target, "TARGET": target, "FIXTURE_MAIN": target,
+               "FIXTURE_BUILD": target if build_matches else self.env["PREVIOUS"]}
+        return subprocess.run(["bash", str(RELEASE / "actions.sh")], cwd=self.root, env=env, capture_output=True, text=True)
+
+    def test_selects_exact_successful_attempt_without_trusting_old_audit_marker(self):
+        result = self.release("frontend.txt")
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        request = json.loads((self.root / "captured-request.json").read_text())
+        self.assertEqual("42-7", request["build"])
+        self.assertEqual("configured-unconfirmed", request["audit"])
+        self.assertEqual({"polyu-app", "polyu-nginx", "polyu-es", "polyu-mcp"}, set(request["images"]))
+
+    def test_maven_delta_is_rejected_before_production_upload(self):
+        result = self.release("pom.xml")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("changes Maven build or audit inputs", result.stdout)
+        self.assertFalse((self.root / "captured-request.json").exists())
+
+    def test_other_build_sha_cannot_prepare_production(self):
+        result = self.release("frontend.txt", build_matches=False)
+        self.assertNotEqual(0, result.returncode)
+        self.assertFalse((self.root / "captured-request.json").exists())
+
+    def test_legacy_requires_main_under_the_deployment_lock_before_ssh(self):
+        workflow = (RELEASE.parents[1] / ".github" / "workflows" / "deploy.yml").read_text()
+        _, _, legacy = workflow.partition("  legacy-deploy:\n")
+        lock, _, after = legacy.partition("      - name: Require the current main head before legacy deployment\n")
+        self.assertIn("concurrency: deploy-production", lock)
+        self.assertNotIn("ssh-action", lock)
+        script = after.split("        run: |\n", 1)[1].split("\n\n", 1)[0]
+        env = {**self.env, "GITHUB_SHA": self.env["PREVIOUS"], "FIXTURE_MAIN": "a" * 40}
+        result = subprocess.run(["bash", "-e", "-c", textwrap.dedent(script)], env=env, capture_output=True, text=True)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("legacy deploy was superseded", result.stdout)
+        env["FIXTURE_MAIN"] = env["GITHUB_SHA"]
+        subprocess.run(["bash", "-e", "-c", textwrap.dedent(script)], env=env, check=True)

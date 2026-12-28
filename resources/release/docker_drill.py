@@ -69,6 +69,20 @@ class Drill(release.Controller):
         self.project = f"polyu-release-drill-{secrets.token_hex(4)}"
         self.failed_bundle = None
         self.fail_public = False
+        self.fixture_registry = {}
+
+    def docker(self, *args, **kwargs):
+        if args[0] == "login" or (args[0] == "pull" and args[1] in self.fixture_registry):
+            return ""
+        if args[0] == "pull":
+            raise RuntimeError("the drill may only use fixture images")
+        return super().docker(*args, **kwargs)
+
+    def image(self, ref):
+        if ref in self.fixture_registry:
+            local = super().image(self.fixture_registry[ref])
+            return {**local, "digests": [ref]}
+        return super().image(ref)
 
     def compose(self, bundle, *args, **kwargs):
         if bundle.name == self.failed_bundle and args[0] == "up" and args[-1] == "polyu-app":
@@ -133,8 +147,9 @@ def main():
                             "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
                             "-keyout", str(root / "key.pem"), "-out", str(root / "cert.pem")],
                            check=True, capture_output=True)
-            for tag in (base_tag, broken_tag, healthy_tag):
-                subprocess.run(["docker", "build", "--tag", tag, "--build-arg", "VERSION=" + tag.split(":")[1],
+            for tag, sha in ((base_tag, "a" * 40), (broken_tag, "b" * 40), (healthy_tag, "c" * 40)):
+                subprocess.run(["docker", "build", "--tag", tag, "--label", "org.opencontainers.image.revision=" + sha,
+                                "--build-arg", "VERSION=" + tag.split(":")[1],
                                 str(context)], check=True, capture_output=True, timeout=180)
             roles = {"polyu-nginx": "gateway", "polyu-app": "app"}
             services = {}
@@ -175,7 +190,6 @@ def main():
                                            images, pinned, True)
 
             baseline = prepare("baseline", "a" * 40, baseline_id)
-            candidate = prepare("candidate", "b" * 40, candidate_id)
             healthy = prepare("healthy", "c" * 40, controller.image(healthy_tag)["id"])
             healthy["operations_managed"] = True
             first = controller.verify_site(True, "drill-baseline")
@@ -207,7 +221,39 @@ def main():
             controller.owned(controller.inventory(), baseline, exact=True)
             print("PASS: rejected build evidence, baseline runtime unchanged.", flush=True)
 
-            queue("13-1", candidate)
+            def prepare_request(ident, compose):
+                inbox = controller.inbox / ident
+                inbox.mkdir()
+                (inbox / release.FILES[0]).write_text(json.dumps(compose))
+                for name in release.FILES[1:]:
+                    (inbox / name).write_bytes((root / name).read_bytes())
+                refs = {svc: f"ghcr.io/fixture/polyu-agent-{release.IMAGES[svc]}@sha256:{'d' * 64}" for svc in release.ROLL}
+                controller.fixture_registry.update({ref: broken_tag for ref in refs.values()})
+                (inbox / "request.json").write_text(json.dumps({
+                    "source": "b" * 40, "previous": baseline["source"], "build": "12-1", "compatibility": "drill",
+                    "controller": controller.version, "audit": "skipped", "images": refs,
+                }))
+
+            topology = json.loads(json.dumps(services))
+            topology["polyu-app"]["volumes_from"] = ["polyu-nginx:ro"]
+            prepare_request("12-2", {"services": topology})
+            try:
+                controller.stage("12-2", "fixture", "fixture-token")
+            except release.ReleaseError as exc:
+                check(str(exc) == "compose-service-topology-change:polyu-app", f"unexpected topology rejection: {exc}")
+            else:
+                raise RuntimeError("candidate inherited different mounts")
+            check(controller.state()["tx"] is None, "rejected topology was queued")
+            controller.owned(controller.inventory(), baseline, exact=True)
+            print("PASS: Compose volumes_from rejected before any service changed.", flush=True)
+
+            prepare_request("13-1", {"services": services})
+            controller.stage("13-1", "fixture", "fixture-token")
+            staged = controller.state()["tx"]
+            check(staged["phase"] == "queued", "unchanged Compose topology did not stage")
+            candidate = staged["candidate"]
+            controller.owned(controller.inventory(), baseline, exact=True)
+            print("PASS: staging pinned inspected image revisions and queued the candidate without switching.", flush=True)
             controller.wait_for("warming")
             controller.wait_healthy()
             actual = controller.inventory()
@@ -290,6 +336,31 @@ def main():
             controller.roll(baseline, candidate)
             controller.wait_healthy()
             print("PASS: failed recovery froze the incident and retained the pending alert across ticks.", flush=True)
+
+            queue("18-2", healthy)
+            tx = controller.wait_for("observing")
+            controller.acknowledge(tx["id"], tx["fingerprint"], "passed")
+            controller.advance_time(next_probe=0, since=release.time.time() - release.OBSERVE - 1)
+            controller.wait_for("promoting")
+            bundle = controller.bundle_directory / healthy["bundle"]
+            (root / release.FILES[0]).write_bytes(controller.operations_file(bundle))
+            override = root / "injected-runtime-drift.json"
+            override.write_text('{"services":{"polyu-app":{"environment":{"RAG_NEWS_ENABLED":"false"}}}}')
+            altered = json.loads(controller.operations_file(bundle))
+            altered["include"][0]["path"].append(str(override))
+            entry = root / "injected-operations.json"
+            entry.write_text(json.dumps(altered))
+            controller.compose(root, "up", "-d", "--no-deps", "--force-recreate", "polyu-app", entry=entry)
+            controller.wait_healthy()
+            controller.owned(controller.inventory(), healthy, exact=True)
+            failed = controller.wait_for("recovery-queued")
+            check(failed["reason"] == "promotion-failed:runtime-compose-config-mismatch", "wrong promotion failure")
+            controller.wait_for("recovered")
+            controller.owned(controller.inventory(), baseline, exact=True)
+            check(controller.state()["current"]["source"] == baseline["source"], "promotion failure advanced the ledger")
+            check((root / release.FILES[0]).read_bytes() == controller.operations_file(controller.bundle_directory / baseline["bundle"]),
+                  "promotion failure left standard Compose on the rejected candidate")
+            print("PASS: same-image runtime drift blocked promotion and restored the verified runtime and operations entry.", flush=True)
 
             queue("19-1", healthy)
             tx = controller.wait_for("observing")
