@@ -11,6 +11,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -36,6 +37,10 @@ EXTERNAL_FRESH = 120
 OBSERVE = 600
 OBSERVATION_LIMIT = 960
 INTERVAL = 60
+MAX_SAMPLE_GAP = 2 * INTERVAL
+MIN_HEALTHY_SAMPLES = OBSERVE // INTERVAL
+MAX_RECOVERY_ATTEMPTS = 2
+MAINTENANCE_APPROVAL_TTL = 3600
 TICK_BUDGET = 600
 MCP_WAIT = 240
 WORKER_FRESH = 2 * TICK_BUDGET
@@ -96,6 +101,23 @@ def controller_version(directory):
     return hashlib.sha256(encode({key: digest(directory / key) for key in ("release.py", "probe.py", "install.sh")})).hexdigest()
 
 
+def maintenance_approval():
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    with contextlib.ExitStack() as streams:
+        fd = os.open("/", flags | os.O_DIRECTORY)
+        streams.callback(os.close, fd)
+        for folder in ("etc", "polyu-release"):
+            fd = os.open(folder, flags | os.O_DIRECTORY, dir_fd=fd)
+            streams.callback(os.close, fd)
+            mode = os.fstat(fd)
+            fail("untrusted-maintenance-approval-directory", mode.st_uid == 0 and not mode.st_mode & 0o022)
+        with os.fdopen(os.open("maintenance.json", flags | os.O_NONBLOCK, dir_fd=fd)) as stream:
+            mode = os.fstat(stream.fileno())
+            fail("untrusted-maintenance-approval-file", stat.S_ISREG(mode.st_mode) and mode.st_uid == 0
+                 and not mode.st_mode & 0o022 and mode.st_size <= 32768)
+            return json.load(stream)
+
+
 class Controller:
     def __init__(self, root):
         self.root = root
@@ -134,6 +156,9 @@ class Controller:
         if self.env_file.stat().st_mode & 0o077:
             raise ReleaseError("production-env-permissions-must-be-0600")
         return hmac.digest((self.directory / "config.key").read_bytes(), self.env_file.read_bytes(), "sha256").hex()
+
+    def maintenance_compose_pin(self, config):
+        return hmac.digest((self.directory / "config.key").read_bytes(), b"maintenance-compose\0" + encode(config), "sha256").hex()
 
     def command(self, argv, timeout=30, env=None, data=None):
         proc_env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "LC_ALL": "C"}
@@ -328,6 +353,61 @@ class Controller:
         self.save(state)
         return self.public_manifest(current)
 
+    def maintenance_evidence(self, source, workflow, compatibility):
+        state = self.state()
+        previous = state["current"]
+        fail("maintenance-requires-existing-baseline", previous is not None)
+        fail("release-in-progress", not state["tx"] or state["tx"]["phase"] not in ACTIVE)
+        fail("invalid-maintenance-baseline", valid(source, SHA) and valid(workflow, RUN) and valid(compatibility, TOKEN)
+             and source != previous["source"] and source not in state["blocked"])
+        config_pin = self.env_pin()
+        files = {name: digest(self.root / name) for name in FILES}
+        live = self.inventory()
+        fail("baseline-unhealthy", self.ready(live))
+        cfg = self.config(self.root)
+        images = {}
+        for svc in IMAGES:
+            repo = previous["images"][svc]["ref"].split("@", 1)[0]
+            reference_pattern = re.escape(repo) + "@sha256:" + DIGEST
+            configured = cfg["services"][svc]["image"]
+            fail(f"maintenance-image-not-immutable:{svc}", valid(configured, reference_pattern) or valid(configured, "sha256:" + DIGEST))
+            local = self.image(configured)
+            refs = sorted(ref for ref in local["digests"] if valid(ref, reference_pattern))
+            unchanged_es = svc == "polyu-es" and local["id"] == previous["inventory"][svc]
+            fail(f"maintenance-image-mismatch:{svc}", local["id"] == live[svc]["id"] and refs
+                 and configured in (local["id"], *refs) and (unchanged_es or local["revision"] == source))
+            images[svc] = {"id": local["id"], "ref": refs[0] if configured == local["id"] else configured}
+        self.verify_runtime_config(self.root)
+        news = self.news(cfg)
+        fingerprint = self.verify_site(news, "maintenance-" + workflow)
+        fail("maintenance-host-public-fingerprint-mismatch", self.verify_site(news, "maintenance-" + workflow, public=True) == fingerprint)
+        fail("maintenance-files-changed", self.env_pin() == config_pin and
+             all(digest(self.root / name) == checksum for name, checksum in files.items()))
+        return {"previous": previous["source"], "source": source, "build": workflow, "compatibility": compatibility,
+                "images": images, "inventory": {svc: live[svc]["id"] for svc in SERVICE_ORDER},
+                "files": files, "env_pin": config_pin, "compose_pin": self.maintenance_compose_pin(cfg),
+                "news": news, "fingerprint": fingerprint}
+
+    def enroll_maintenance(self):
+        approval = maintenance_approval()
+        state = self.state()
+        approved_at = approval.get("approved_at") if isinstance(approval, dict) else None
+        fail("invalid-maintenance-approval", type(approved_at) is int and approved_at > state.get("maintenance_at", 0)
+             and 0 <= time.time() - approved_at <= MAINTENANCE_APPROVAL_TTL and isinstance(approval.get("baseline"), dict))
+        expected = approval["baseline"]
+        fail("release-worker-not-ready", self.worker_ready())
+        actual = self.maintenance_evidence(expected.get("source"), expected.get("build"), expected.get("compatibility"))
+        fail("maintenance-approval-mismatch", actual == expected and time.time() - approved_at <= MAINTENANCE_APPROVAL_TTL)
+        ident = "maintenance-" + secrets.token_hex(16)
+        bundle = self.materialize(self.root, ident, actual["images"])
+        current = self.manifest(bundle, actual, actual["images"], actual["inventory"], actual["news"])
+        fail("maintenance-files-changed", current["env_pin"] == actual["env_pin"] and
+             all(current["files"][name] == actual["files"][name] for name in FILES)
+             and self.maintenance_compose_pin(self.config(self.root)) == actual["compose_pin"])
+        fail("maintenance-approval-expired", time.time() - approved_at <= MAINTENANCE_APPROVAL_TTL)
+        self.save({**state, "current": current, "freeze": None, "repair": None, "maintenance_at": approved_at})
+        return self.public_manifest(current)
+
     def stage(self, ident, registry_user, token):
         fail("invalid-run", valid(ident, RUN))
         source = self.inbox / ident
@@ -431,7 +511,7 @@ class Controller:
         self.compose(bundle, "up", "-d", "--no-deps", "--pull", "never", "--no-build", "polyu-nginx", timeout=100)
 
     def queue_recovery(self, state, reason):
-        state["tx"].update(phase="recovery-queued", reason=reason)
+        state["tx"].update(phase="recovery-queued", reason=reason, recovery_attempts=0)
         self.save(state)
 
     def freeze(self, state, reason):
@@ -479,16 +559,8 @@ class Controller:
             if phase == "switching":
                 self.queue_recovery(state, "interrupted-switch")
                 return
-            if phase == "recovery-queued":
-                self.verify_operations_file(current, candidate)
-                tx["phase"] = "recovering"
-                self.save(state)
-                self.roll(current, candidate)
-                tx.update(phase="recovery-warming", deadline=time.time() + READINESS)
-                self.save(state)
-                return
-            if phase == "recovering":
-                self.freeze(state, "interrupted-recovery")
+            if phase in ("recovery-queued", "recovering"):
+                self.resume_recovery(state)
                 return
             if phase == "promoting":
                 self.promote(state)
@@ -496,10 +568,15 @@ class Controller:
 
             recovering = phase == "recovery-warming"
             expected = current if recovering else candidate
+            started = time.time()
+            if phase == "observing":
+                if started >= tx["since"] + OBSERVATION_LIMIT:
+                    self.freeze(state, "release-observation-unconfirmed")
+                    return
+                if started < tx["next_probe"]:
+                    return
             self.checked_bundle(expected)
-            if phase == "observing" and time.time() < tx["next_probe"]:
-                return
-            stamp = f'{tx["id"]}-{int(time.time())}'
+            stamp = f'{tx["id"]}-{int(started)}'
             frontend, local_error = self.sample_origin(expected, stamp)
             public_error = self.sample_public(expected, stamp, frontend) if frontend else None
 
@@ -525,7 +602,7 @@ class Controller:
                     return
             else:
                 local_error = local_error or (None if frontend == tx["fingerprint"] else "frontend-content-drift")
-                if self.observe(state, now, local_error, public_error):
+                if self.observe(state, started, now, local_error, public_error):
                     return
             self.save(state)
         except (ReleaseError, OSError, ValueError) as exc:
@@ -542,6 +619,32 @@ class Controller:
                 self.queue_recovery(state, "promotion-failed:" + reason)
             else:
                 self.queue_recovery(state, reason)
+
+    def resume_recovery(self, state):
+        tx = state["tx"]
+        current, candidate = state["current"], tx["candidate"]
+        self.verify_operations_file(current, candidate)
+        base = self.checked_bundle(current)
+        self.validate_local_images(current)
+        inventory = self.inventory()
+        self.owned(inventory, current, candidate)
+        fail("stateful-inventory-incomplete", all(svc in inventory for svc in SERVICE_ORDER if svc not in ROLL))
+        interrupted = tx["phase"] == "recovering"
+        restored = interrupted and self.ready(inventory) and all(inventory[svc]["id"] == current["inventory"][svc]
+                                                              for svc in SERVICE_ORDER)
+        if restored:
+            try:
+                self.verify_runtime_config(base)
+            except ReleaseError:
+                restored = False
+        if not restored:
+            attempts = tx.get("recovery_attempts", 1 if interrupted else 0)
+            fail("recovery-attempt-limit", attempts < MAX_RECOVERY_ATTEMPTS)
+            tx.update(phase="recovering", recovery_attempts=attempts + 1)
+            self.save(state)
+            self.roll(current, candidate)
+        tx.update(phase="recovery-warming", deadline=time.time() + READINESS)
+        self.save(state)
 
     def sample_origin(self, expected, stamp):
         try:
@@ -561,12 +664,20 @@ class Controller:
         except ReleaseError as exc:
             return str(exc)
 
-    def observe(self, state, now, local_error, public_error):
+    def observe(self, state, started, now, local_error, public_error):
         tx = state["tx"]
         external = read(self.directory / "results" / f'{tx["id"]}.external.json', {})
         tx["external"] = external or None
+        deadline = tx["since"] + OBSERVATION_LIMIT
+        if now >= deadline or (not external and now - tx["since"] >= EXTERNAL_WAIT):
+            self.freeze(state, "release-observation-unconfirmed")
+            return True
         observed_at = external.get("at", 0)
         result = external.get("result") if 0 <= now - observed_at <= EXTERNAL_FRESH else None
+        previous = tx.get("last_sample_at")
+        if previous is None or not 0 < now - previous <= MAX_SAMPLE_GAP:
+            tx.update(failures=0, public_failures=0, healthy_samples=0, healthy_since=None)
+        tx["last_sample_at"] = now
         tx["failures"] = tx["failures"] + 1 if local_error else 0
         if public_error and not local_error and result == "failed":
             if tx.get("used_external_at") != observed_at:
@@ -574,18 +685,21 @@ class Controller:
                 tx["used_external_at"] = observed_at
         else:
             tx["public_failures"] = 0
-        tx["next_probe"] = now + INTERVAL
+        tx["next_probe"] = started + INTERVAL
         tx["last_probe"] = {"origin": local_error or "passed", "public": public_error or ("skipped" if local_error else "passed"),
                             "actions": result or "unavailable"}
+        if not local_error and not public_error and result == "passed":
+            tx["healthy_since"] = tx.get("healthy_since") or now
+            tx["healthy_samples"] = tx.get("healthy_samples", 0) + 1
+        else:
+            tx.update(healthy_since=None, healthy_samples=0)
         if tx["failures"] >= 3:
             self.queue_recovery(state, "repeated-origin-failure:" + local_error)
         elif tx["public_failures"] >= 3:
             self.queue_recovery(state, "public-failure-confirmed-by-actions:" + public_error)
-        elif not local_error and not public_error and result == "passed" and now - tx["since"] >= OBSERVE:
-            tx.update(phase="promoting", promotion_deadline=now + EXTERNAL_FRESH)
+        elif tx["healthy_samples"] >= MIN_HEALTHY_SAMPLES and now - tx["healthy_since"] >= OBSERVE:
+            tx.update(phase="promoting", promotion_deadline=min(deadline, now + EXTERNAL_FRESH))
             self.save(state)
-        elif now - tx["since"] >= OBSERVATION_LIMIT or (not external and now - tx["since"] >= EXTERNAL_WAIT):
-            self.freeze(state, "release-observation-unconfirmed")
         else:
             return False
         return True
@@ -598,8 +712,7 @@ class Controller:
         self.owned(inventory, candidate, exact=True)
         fail("candidate-unhealthy-before-promotion", self.ready(inventory))
         self.verify_runtime_config(bundle)
-        if (self.root / FILES[0]).read_bytes() != self.operations_file(bundle):
-            fail("promotion-evidence-expired", time.time() <= tx["promotion_deadline"])
+        fail("promotion-evidence-expired", time.time() < tx["promotion_deadline"])
         self.publish_operations(candidate, state["current"])
         self.save({**state, "current": candidate, "repair": None, "tx": {**tx, "phase": "verified"}})
 
@@ -652,7 +765,8 @@ class Controller:
                       key=lambda event: event["synthetic"])
 
     def status(self, tx):
-        return {**{key: tx[key] for key in ("id", "phase", "reason", "fingerprint", "external", "last_probe") if key in tx},
+        return {**{key: tx[key] for key in ("id", "phase", "reason", "fingerprint", "external", "last_probe",
+                                          "healthy_samples", "healthy_since", "recovery_attempts") if key in tx},
                 "candidate": self.public_manifest(tx["candidate"])}
 
     def acknowledge(self, ident, fingerprint, result):
@@ -695,6 +809,11 @@ def main():
     enroll.add_argument("workflow")
     enroll.add_argument("ident")
     enroll.add_argument("external")
+    evidence = commands.add_parser("maintenance-evidence")
+    evidence.add_argument("source")
+    evidence.add_argument("workflow")
+    evidence.add_argument("compatibility")
+    commands.add_parser("maintenance-enroll")
     st = commands.add_parser("submit")
     st.add_argument("ident")
     st.add_argument("owner")
@@ -771,6 +890,12 @@ def main():
                 controller.tick()
             elif args.command == "enroll":
                 print(json.dumps(controller.baseline(args.source, args.owner, args.compatibility, args.workflow, args.ident, args.external)))
+            elif args.command == "maintenance-evidence":
+                fail("use-deployment-account", os.geteuid() != 0)
+                print(json.dumps(controller.maintenance_evidence(args.source, args.workflow, args.compatibility)))
+            elif args.command == "maintenance-enroll":
+                fail("use-deployment-account", os.geteuid() != 0)
+                print(json.dumps(controller.enroll_maintenance()))
             elif args.command == "submit":
                 controller.stage(args.ident, args.owner, input().strip())
             elif args.command == "repair":

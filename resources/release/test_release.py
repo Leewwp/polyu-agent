@@ -1,8 +1,10 @@
 import json
+import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import release
@@ -164,8 +166,9 @@ class ReleaseTest(unittest.TestCase):
         for ident, fingerprint in (("55-1", FRONTEND), (RUN, "d" * 64)):
             with self.assertRaisesRegex(ReleaseError, "stale-or-invalid"):
                 self.external(ident=ident, fingerprint=fingerprint)
-        self.external()
-        self.assertEqual("observing", self.tick(release.OBSERVE))
+        for _ in range(release.OBSERVE // release.INTERVAL):
+            self.external()
+            self.assertEqual("observing", self.tick(release.INTERVAL))
         self.external()
         self.assertEqual("promoting", self.tick(release.INTERVAL))
         self.assertEqual("verified", self.tick())
@@ -212,11 +215,105 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual([], c.pending_alerts())
         self.assertFalse(c.claim_alert(RUN, "45-1"))
 
-    def test_interrupted_recovery_is_not_repeated(self):
+    def test_completed_recovery_is_not_repeated_after_a_worker_restart(self):
         c = self.controller
         c.queue("recovering")
-        self.assertEqual("frozen", self.tick())
+        self.assertEqual("recovery-warming", self.tick())
+        self.assertEqual("recovered", self.tick())
         self.assertEqual([], c.switches)
+
+    def test_partial_recovery_resumes_once_after_a_worker_restart(self):
+        c = self.controller
+        c.queue("recovering")
+        c.live["polyu-app"] = NEXT
+        self.assertEqual("recovery-warming", self.tick())
+        self.assertEqual(2, c.state()["tx"]["recovery_attempts"])
+        self.assertEqual("recovered", self.tick())
+        self.assertEqual([BASE], c.switches)
+
+    def test_interrupted_retry_exhausts_recovery_budget(self):
+        c = self.controller
+        c.queue("recovering")
+        c.live["polyu-app"] = NEXT
+        state = c.state()
+        state["tx"]["recovery_attempts"] = release.MAX_RECOVERY_ATTEMPTS
+        c.save(state)
+        self.assertEqual("frozen", self.tick())
+        self.assertEqual("recovering-failed:recovery-attempt-limit", c.state()["tx"]["reason"])
+        self.assertEqual([], c.switches)
+
+    def test_timer_gap_resets_the_observation_even_with_a_recent_actions_probe(self):
+        c = self.controller
+        c.queue()
+        self.tick()
+        self.tick()
+        for _ in range(4):
+            self.external()
+            self.assertEqual("observing", self.tick(release.INTERVAL))
+        self.assertEqual(4, c.state()["tx"]["healthy_samples"])
+        c.now += 65
+        self.external()
+        self.assertEqual("observing", self.tick(release.INTERVAL))
+        tx = c.state()["tx"]
+        self.assertEqual(1, tx["healthy_samples"])
+        self.assertEqual(c.now, tx["healthy_since"])
+
+    def test_observation_expiry_takes_priority_over_a_late_success(self):
+        c = self.controller
+        c.queue()
+        self.tick()
+        self.tick()
+        for _ in range(10):
+            self.external()
+            self.assertEqual("observing", self.tick(release.INTERVAL))
+        c.now += release.OBSERVATION_LIMIT - 10 * release.INTERVAL
+        self.external()
+        self.assertEqual("frozen", self.tick())
+        self.assertEqual(BASE, c.state()["current"]["source"])
+
+    def test_expired_or_replayed_maintenance_approval_is_rejected(self):
+        c = self.controller
+        state = c.state()
+        state["maintenance_at"] = c.now - 1
+        c.save(state)
+        for approved_at in (c.now - 1, c.now + 1, c.now - release.MAINTENANCE_APPROVAL_TTL - 1):
+            with patch.object(release.time, "time", return_value=c.now):
+                with patch.object(release, "maintenance_approval", return_value={"approved_at": approved_at, "baseline": {}}):
+                    with self.assertRaisesRegex(ReleaseError, "invalid-maintenance-approval"):
+                        c.enroll_maintenance()
+        self.assertEqual(BASE, c.state()["current"]["source"])
+
+    def test_maintenance_approval_rejects_writable_directories_and_symlinks(self):
+        fake_root = self.controller.root
+        protected = fake_root / "etc" / "polyu-release"
+        protected.mkdir(parents=True)
+        protected.parent.chmod(0o755)
+        protected.chmod(0o755)
+        marker = protected / "maintenance.json"
+        marker.write_text('{"approved_at":1000,"baseline":{}}')
+        marker.chmod(0o644)
+        open_file, fstat = os.open, os.fstat
+
+        def open_fixture(path, *args, **kwargs):
+            return open_file(fake_root if path == "/" else path, *args, **kwargs)
+
+        def stat_fixture(fd):
+            data = fstat(fd)
+            return SimpleNamespace(st_uid=0, st_size=data.st_size, st_mode=data.st_mode)
+
+        with patch.object(os, "open", side_effect=open_fixture), patch.object(os, "fstat", side_effect=stat_fixture):
+            self.assertEqual(1000, release.maintenance_approval()["approved_at"])
+            protected.chmod(0o775)
+            with self.assertRaisesRegex(ReleaseError, "untrusted-maintenance-approval-directory"):
+                release.maintenance_approval()
+            protected.chmod(0o755)
+            marker.chmod(0o664)
+            with self.assertRaisesRegex(ReleaseError, "untrusted-maintenance-approval-file"):
+                release.maintenance_approval()
+            marker.rename(protected / "other.json")
+            marker.symlink_to("other.json")
+            with self.assertRaises(OSError):
+                release.maintenance_approval()
 
     def test_compatibility_failure_blocks_staging(self):
         c = self.controller
@@ -254,7 +351,7 @@ class ReleaseTest(unittest.TestCase):
         with patch.object(c, "promote", side_effect=release.VersionError("unexpected-image:polyu-app")):
             self.assertEqual("recovery-queued", self.tick())
         self.assertEqual("frozen", self.tick())
-        self.assertEqual("recovering-failed:unexpected-image:polyu-app", c.state()["tx"]["reason"])
+        self.assertEqual("recovery-queued-failed:unexpected-image:polyu-app", c.state()["tx"]["reason"])
         self.assertEqual([], c.switches)
 
     def test_no_fresh_monitor_prevents_even_queued_switch(self):

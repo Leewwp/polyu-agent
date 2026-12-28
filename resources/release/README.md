@@ -27,12 +27,30 @@ gh workflow run deploy --ref main -f operation=release \
 
 - 工作流暂存 Compose 和建表 SQL，宿主先用短期 GHCR 凭据按摘要准备镜像，验证 OCI revision、现役版本、配置和上版镜像缓存，再持久化待执行事务。凭据不进入候选目录、版本清单或系统服务环境。
 - 宿主按不可变 ID 启动 MCP、应用和 nginx，MCP 就绪后重启应用。ES、PG、Redis、MinIO 和 RocketMQ 使用已验证镜像与原拓扑。保护发布在归一化 Compose 中仅允许这三个滚动服务的镜像引用变化，包含继承挂载在内的配置变化均需监督维护。SQL、磁盘迁移及数据不兼容由监督维护处理。
-- 发布端验证四个镜像、九个容器健康状态、原站 HTTPS、首页及模块脚本、匿名身份和已开启的资讯列表。Actions 从公网独立检查同一前端指纹及接口。探针只使用 GET。首次就绪后约每分钟复查至少十分钟。连续三个原站失败样本或三个由独立 Actions 样本确认的公网失败可触发恢复。单侧公网故障或缺少 Actions 证据会暂缓确认，到期冻结并发事件。
-- 状态与版本资料位于宿主 `/opt/polyu/release-state/`。启用 linger 的用户 timer 在 Actions 退出、SSH 断开或宿主重启后处理持久事务。每轮有独立运行预算，回退意图先落盘，由下一轮执行。晋级时发现运行配置不符，也在核对容器归属、运维入口和上版文件后恢复。恢复成功时隔离问题 SHA 并要求指定已评审的修复 SHA。无法安全恢复时冻结并保存单条事件。GitHub 负责投递、重试并核验事件，宿主保留确认记录。
+- 发布端验证四个镜像、九个容器健康状态、原站 HTTPS、首页及模块脚本、匿名身份和已开启的资讯列表。Actions 从公网独立检查同一前端指纹及接口。探针只使用 GET。晋级需要至少十个连续健康采样，覆盖至少十分钟，采样间隔不超过两分钟。超出间隔重新计数，观察到期后冻结。连续三个原站失败样本或三个由独立 Actions 样本确认的公网失败可触发恢复。
+- 状态与版本资料位于宿主 `/opt/polyu/release-state/`。启用 linger 的用户 timer 在 Actions 退出、SSH 断开或宿主重启后处理持久事务。每轮有独立运行预算，回退意图先落盘，由下一轮执行。回退中断后再次核对容器归属和上一版配置，允许一次续做。已还原的健康实例直接进入恢复验证。恢复成功时隔离问题 SHA 并要求指定已评审的修复 SHA。无法安全恢复时冻结并保存单条事件。GitHub 负责投递、重试并核验事件，宿主保留确认记录。
 - 从 `/opt/polyu` 使用 `docker compose --env-file polyu-prod.env -f polyu-prod.compose.yaml`。首次确认保护版本或恢复上一版后，标准 Compose 路径原子指向已验证的配置与应用镜像，辅助容器、证书和备份仍使用原项目路径。ES 保留原引用，控制器核对其运行镜像。`inspect` 的 `current.bundle` 标明已验证清单。维护时保留所需的本机镜像和版本目录，执行 `up`、重建容器或更改部署配置前检查发布事务已结束。
 - 已恢复且当前版本重新通过检查后，`operation=repair` 绑定 `previous` 与已评审修复 `target`，再执行 `release`。故障现场仍有外来版本或服务异常时，须先在受控维护中恢复并核对已知基线。事件处理和工作流状态可查 `operation=inspect`。
 
 有计划地修改 `polyu-prod.env` 时，保留受限权限的旧配置备份，在无活动发布时应用配置，并根据变更范围按运维流程重建相应容器。实例就绪后再次运行 `enroll`，使用 `inspect` 中的当前 `source`、`build` 的 run ID 和既有兼容性标识。程序以当前镜像和 Compose 配置重新比对运行实例和内外部探针，验证通过后更新 env 指纹。若核对失败，恢复旧 env 和对应运行配置后重新检查。涉及数据库、ES 或 Compose 拓扑变更的维护使用专项流程。
+
+## 监督维护后登记新版本
+
+数据库、ES、Maven 或 Compose 拓扑变更按监督维护流程实施。在没有活动事务时，维护窗口持有 `/opt/polyu/release-state/lock` 的排他锁，部署经过审查的 Compose、SQL 和不可变镜像。应用镜像的 OCI revision 要与目标 SHA 一致，沿用的 ES 镜像保留原不可变标识。将当前生产 Compose 和 SQL 放在 `/opt/polyu` 的标准路径。服务就绪后释放维护锁，以部署用户生成登记依据。
+
+```bash
+umask 077
+/usr/bin/python3 -B /opt/polyu/.release-controller/current/release.py \
+  maintenance-evidence "$REVIEWED_SHA" "$BUILD_RUN_ID-$BUILD_ATTEMPT" "$COMPATIBILITY_ID" > maintenance-evidence.json
+```
+
+管理员独立核对审核过的目标、成功构建的 run/attempt、镜像摘要、配置和数据兼容性，并从宿主之外执行 `probe.py --nonce maintenance-<run-id> --expected <fingerprint>`。依据中 `news` 为 `true` 时加 `--news`。核对完成后，管理员用自己的权限将以下结构的 JSON 放入 `/etc/polyu-release/maintenance.json`。目录和文件必须归 root，部署用户可读，组和其他用户不可写。`baseline` 使用完整的依据对象，`approved_at` 使用批准时的 Unix 秒数。
+
+```json
+{"approved_at": 0, "baseline": {}}
+```
+
+部署用户运行 `/usr/bin/python3 -B /opt/polyu/.release-controller/current/release.py maintenance-enroll`。命令在锁内重新比对现场和审批文件，确认后基线才前进。每份批准一小时内可用且只能消费一次。维护依据留在受控目录。此入口在宿主本地执行，Actions 的 `enroll` 只重验证原基线。
 
 ## 本地可重复验收
 
@@ -42,4 +60,4 @@ bash resources/release/docker-drill.sh
 python3 -I -B resources/docker/check-es-plugin-compat.py
 ```
 
-Docker 演练以独立 Compose 项目和随机本机端口启动九个合成服务及 TLS。镜像 registry 响应由本地构建的 fixture 代替。场景覆盖构建拒绝、合法暂存、继承挂载被拦截、模块缺失、部分滚动、错版、单侧公网故障、Actions 断联、回退失败、晋级失败后恢复，以及标准 Compose 和 env 重验证。单测还覆盖单轮计时、交叉采样、释放租约和告警确认。
+Docker 演练以独立 Compose 项目和随机本机端口启动九个合成服务及 TLS，并用本地镜像代替 registry 响应。它覆盖构建拒绝、合法暂存、继承挂载被拦截、模块缺失、进程在回退中断后重启、部分滚动、错版、单侧公网故障、Actions 断联、回退失败、持续采样、晋级失败后恢复、env 重验证和监督维护重新登记。

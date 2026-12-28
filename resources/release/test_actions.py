@@ -112,6 +112,14 @@ class ActionsTest(unittest.TestCase):
         self.assertNotEqual(0, result.returncode)
         self.assertFalse((self.root / "captured-request.json").exists())
 
+    def test_scheduler_cannot_dispatch_supervised_maintenance_enrollment(self):
+        workflow = (RELEASE.parents[1] / ".github" / "workflows" / "deploy.yml").read_text()
+        self.assertNotIn("maintenance-enroll", workflow)
+        env = {**self.env, "GITHUB_SHA": self.env["PREVIOUS"], "OPERATION": "maintenance-enroll"}
+        result = subprocess.run(["bash", str(RELEASE / "actions.sh")], cwd=self.root, env=env, capture_output=True, text=True)
+        self.assertEqual(2, result.returncode, result.stdout + result.stderr)
+        self.assertFalse((self.root / "captured-request.json").exists())
+
     def test_legacy_requires_main_under_the_deployment_lock_before_ssh(self):
         workflow = (RELEASE.parents[1] / ".github" / "workflows" / "deploy.yml").read_text()
         _, _, legacy = workflow.partition("  legacy-deploy:\n")

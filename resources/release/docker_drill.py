@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 import release
 from probe import probe
@@ -70,6 +71,8 @@ class Drill(release.Controller):
         self.failed_bundle = None
         self.fail_public = False
         self.fixture_registry = {}
+        self.fixture_digests = {}
+        self.interrupt_bundle = None
 
     def docker(self, *args, **kwargs):
         if args[0] == "login" or (args[0] == "pull" and args[1] in self.fixture_registry):
@@ -82,9 +85,12 @@ class Drill(release.Controller):
         if ref in self.fixture_registry:
             local = super().image(self.fixture_registry[ref])
             return {**local, "digests": [ref]}
-        return super().image(ref)
+        local = super().image(ref)
+        return {**local, "digests": self.fixture_digests.get(local["id"], local["digests"])}
 
     def compose(self, bundle, *args, **kwargs):
+        if bundle.name == self.interrupt_bundle and args[0] == "up" and args[-1] == "polyu-app":
+            os._exit(73)
         if bundle.name == self.failed_bundle and args[0] == "up" and args[-1] == "polyu-app":
             raise release.ReleaseError("injected-app-roll-failure")
         return super().compose(bundle, *args, **kwargs)
@@ -123,6 +129,17 @@ class Drill(release.Controller):
         state["tx"].update(fields)
         self.save(state)
 
+    def complete_observation(self):
+        tx = self.wait_for("observing")
+        for sample in range(1, release.MIN_HEALTHY_SAMPLES + 3):
+            with patch.object(release.time, "time", return_value=tx["since"] + sample * release.INTERVAL):
+                self.acknowledge(tx["id"], tx["fingerprint"], "passed")
+                with self.locked():
+                    self.tick()
+            if self.state()["tx"]["phase"] == "promoting":
+                return tx
+        raise RuntimeError("continuous observation did not produce a promotion")
+
 
 def check(condition, failure):
     if not condition:
@@ -136,6 +153,8 @@ def main():
         base_tag = f"{controller.project}:baseline"
         broken_tag = f"{controller.project}:missing-js"
         healthy_tag = f"{controller.project}:healthy"
+        maintenance_tag = f"{controller.project}:maintenance"
+        next_tag = f"{controller.project}:next"
         try:
             context = root / "fixture"
             context.mkdir()
@@ -147,7 +166,8 @@ def main():
                             "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
                             "-keyout", str(root / "key.pem"), "-out", str(root / "cert.pem")],
                            check=True, capture_output=True)
-            for tag, sha in ((base_tag, "a" * 40), (broken_tag, "b" * 40), (healthy_tag, "c" * 40)):
+            for tag, sha in ((base_tag, "a" * 40), (broken_tag, "b" * 40), (healthy_tag, "c" * 40),
+                             (maintenance_tag, "e" * 40), (next_tag, "f" * 40)):
                 subprocess.run(["docker", "build", "--tag", tag, "--label", "org.opencontainers.image.revision=" + sha,
                                 "--build-arg", "VERSION=" + tag.split(":")[1],
                                 str(context)], check=True, capture_output=True, timeout=180)
@@ -181,8 +201,11 @@ def main():
             check(baseline_id != candidate_id, "fixture image versions are indistinguishable")
 
             def prepare(label, sha, rolling):
-                images = {svc: {"id": rolling if svc in release.ROLL else baseline_id, "ref": label}
-                          for svc in release.IMAGES}
+                images = {
+                    svc: {"id": rolling if svc in release.ROLL else baseline_id,
+                          "ref": f"ghcr.io/fixture/polyu-agent-{name}@sha256:{sha[0] * 64}"}
+                    for svc, name in release.IMAGES.items()
+                }
                 bundle = controller.materialize(root, label, images)
                 pinned = {svc: images[svc]["id"] if svc in images else inventory[svc]["id"]
                           for svc in release.SERVICE_ORDER}
@@ -221,16 +244,16 @@ def main():
             controller.owned(controller.inventory(), baseline, exact=True)
             print("PASS: rejected build evidence, baseline runtime unchanged.", flush=True)
 
-            def prepare_request(ident, compose):
+            def prepare_request(ident, compose, previous=baseline, source="b" * 40, image_tag=broken_tag):
                 inbox = controller.inbox / ident
                 inbox.mkdir()
                 (inbox / release.FILES[0]).write_text(json.dumps(compose))
                 for name in release.FILES[1:]:
                     (inbox / name).write_bytes((root / name).read_bytes())
-                refs = {svc: f"ghcr.io/fixture/polyu-agent-{release.IMAGES[svc]}@sha256:{'d' * 64}" for svc in release.ROLL}
-                controller.fixture_registry.update({ref: broken_tag for ref in refs.values()})
+                refs = {svc: f"ghcr.io/fixture/polyu-agent-{release.IMAGES[svc]}@sha256:{source[0] * 64}" for svc in release.ROLL}
+                controller.fixture_registry.update({ref: image_tag for ref in refs.values()})
                 (inbox / "request.json").write_text(json.dumps({
-                    "source": "b" * 40, "previous": baseline["source"], "build": "12-1", "compatibility": "drill",
+                    "source": source, "previous": previous["source"], "build": "12-1", "compatibility": previous["compatibility"],
                     "controller": controller.version, "audit": "skipped", "images": refs,
                 }))
 
@@ -268,15 +291,22 @@ def main():
                 raise RuntimeError("missing JavaScript was accepted")
             controller.advance_time(deadline=release.time.time() - 1)
             controller.wait_for("recovery-queued")
+            interrupted = subprocess.run([sys.executable, "-B", __file__, "--interrupt-recovery", str(root), controller.project],
+                                         timeout=160)
+            check(interrupted.returncode == 73, "worker was not interrupted while recovering")
+            partial = controller.inventory()
+            check(partial["polyu-mcp"]["id"] == baseline_id and partial["polyu-app"]["id"] == candidate_id,
+                  "interruption did not leave a partial rollback")
             subprocess.run([sys.executable, "-B", __file__, "--recover", str(root), controller.project],
                            check=True, timeout=160)
             tx = controller.state()["tx"]
             check("vite-module-missing" in tx["reason"], "wrong rollback trigger")
+            check(tx["recovery_attempts"] == 2, "interrupted rollback was not resumed within its attempt limit")
             check(controller.verify_site(True, "drill-restored") == first, "baseline frontend fingerprint changed")
             controller.owned(controller.inventory(), baseline, exact=True)
             check(controller.state()["current"]["source"] == baseline["source"], "baseline ledger advanced on failure")
             check(candidate["source"] in controller.state()["blocked"], "bad SHA was not quarantined")
-            print("PASS: missing JavaScript detected at origin, independent process restored four known images, bad SHA quarantined.", flush=True)
+            print("PASS: missing JS triggered rollback, interrupted after MCP, then an independent process resumed and quarantined the candidate.", flush=True)
 
             queue("14-1", healthy)
             controller.failed_bundle = healthy["bundle"]
@@ -338,10 +368,7 @@ def main():
             print("PASS: failed recovery froze the incident and retained the pending alert across ticks.", flush=True)
 
             queue("18-2", healthy)
-            tx = controller.wait_for("observing")
-            controller.acknowledge(tx["id"], tx["fingerprint"], "passed")
-            controller.advance_time(next_probe=0, since=release.time.time() - release.OBSERVE - 1)
-            controller.wait_for("promoting")
+            controller.complete_observation()
             bundle = controller.bundle_directory / healthy["bundle"]
             (root / release.FILES[0]).write_bytes(controller.operations_file(bundle))
             override = root / "injected-runtime-drift.json"
@@ -363,9 +390,7 @@ def main():
             print("PASS: same-image runtime drift blocked promotion and restored the verified runtime and operations entry.", flush=True)
 
             queue("19-1", healthy)
-            tx = controller.wait_for("observing")
-            controller.acknowledge(tx["id"], tx["fingerprint"], "passed")
-            controller.advance_time(next_probe=0, since=release.time.time() - release.OBSERVE - 1)
+            tx = controller.complete_observation()
             controller.wait_for("verified")
             check(controller.config(root) == controller.config(controller.bundle_directory / healthy["bundle"]),
                   "standard operations compose diverges from the verified bundle")
@@ -391,21 +416,74 @@ def main():
             controller.checked_bundle(refreshed)
             check(not refreshed["news"], "news probe did not follow the revalidated environment")
             print("PASS: guarded promotion kept standard Compose compatible, env drift blocked releases and re-enrolled after verification.", flush=True)
+
+            maintained_id = controller.image(maintenance_tag)["id"]
+            es_ref = refreshed["images"]["polyu-es"]["ref"]
+            controller.fixture_digests.update({
+                maintained_id: [f"ghcr.io/fixture/polyu-agent-{release.IMAGES[svc]}@sha256:{'e' * 64}" for svc in release.ROLL],
+                baseline_id: [es_ref],
+            })
+            manual = json.loads(json.dumps(services))
+            for svc in release.ROLL:
+                manual[svc]["image"] = maintained_id
+            manual["polyu-es"]["image"] = baseline_id
+            manual["polyu-app"]["init"] = False
+            (root / release.FILES[0]).write_text(json.dumps({"services": manual}))
+            (root / release.FILES[1]).write_text("-- simulated supervised schema maintenance\n")
+            controller.compose(root, "up", "-d", "--wait", "--pull", "never", timeout=90)
+            evidence = controller.maintenance_evidence("e" * 40, "29-2", "schema-upgraded")
+            try:
+                controller.baseline("e" * 40, "fixture", "schema-upgraded", "29-2", "29-3", evidence["fingerprint"])
+            except release.ReleaseError as exc:
+                check(str(exc) == "revalidation-requires-current-baseline", "ordinary enrollment accepted new maintenance baseline")
+            else:
+                raise RuntimeError("ordinary enrollment accepted new maintenance baseline")
+            approval = {"approved_at": int(release.time.time()), "baseline": evidence}
+            mismatch = {**approval, "baseline": {**evidence, "fingerprint": "0" * 64}}
+            with patch.object(release, "maintenance_approval", return_value=mismatch):
+                try:
+                    controller.enroll_maintenance()
+                except release.ReleaseError as exc:
+                    check(str(exc) == "maintenance-approval-mismatch", "wrong evidence did not fail the approval check")
+                else:
+                    raise RuntimeError("incorrect approval was accepted")
+            with patch.object(release, "maintenance_approval", return_value=approval):
+                controller.enroll_maintenance()
+                try:
+                    controller.enroll_maintenance()
+                except release.ReleaseError as exc:
+                    check(str(exc) == "invalid-maintenance-approval", "approval replay was not rejected")
+                else:
+                    raise RuntimeError("consumed approval was accepted twice")
+            new_baseline = controller.state()["current"]
+            check(new_baseline["source"] == "e" * 40 and new_baseline["compatibility"] == "schema-upgraded",
+                  "supervised maintenance did not advance the baseline")
+            controller.checked_bundle(new_baseline)
+            controller.owned(controller.inventory(), new_baseline, exact=True)
+            for event in controller.pending_alerts():
+                check(controller.claim_alert(event["id"], "30-1"), "fixture incident could not be delivered")
+                controller.confirm_alert(event["id"], "30-1")
+            prepare_request("31-1", {"services": manual}, new_baseline, "f" * 40, next_tag)
+            controller.stage("31-1", "fixture", "fixture-token")
+            check(controller.state()["tx"]["phase"] == "queued", "guard did not resume staging from the maintenance baseline")
+            print("PASS: supervised topology and SQL changes consumed single-use approval, then normal release staging resumed.", flush=True)
         finally:
             if (root / release.FILES[0]).exists():
                 controller.compose(root, "down", "--remove-orphans", timeout=120)
-            for tag in (base_tag, broken_tag, healthy_tag):
+            for tag in (base_tag, broken_tag, healthy_tag, maintenance_tag, next_tag):
                 subprocess.run(["docker", "image", "rm", tag], capture_output=True, timeout=30)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 4 and sys.argv[1] == "--recover":
+    if len(sys.argv) == 4 and sys.argv[1] in ("--recover", "--interrupt-recovery"):
         root = Path(sys.argv[2])
         project = sys.argv[3]
         check(root.name.startswith("polyu-guard-drill-") and re.fullmatch(r"polyu-release-drill-[a-f0-9]{8}", project),
               "invalid isolated drill project")
         worker = Drill(root)
         worker.project = project
+        if sys.argv[1] == "--interrupt-recovery":
+            worker.interrupt_bundle = worker.state()["current"]["bundle"]
         worker.wait_for("recovered")
     else:
         main()
