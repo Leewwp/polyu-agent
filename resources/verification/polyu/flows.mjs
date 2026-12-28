@@ -195,7 +195,7 @@ async function api() {
   assert.equal(secondFrames.at(-2).data.messageStatus, 'NORMAL');
   const history = await ok(`/agent/v1/conversations/${conversationId}/messages`, { cookie: user });
   assert.equal(history.filter(message => message.role === 'user').length, 2);
-  assert.equal(history.filter(message => message.content?.includes('Fixture deterministic final answer.')).length, 1);
+  assert.equal(history.filter(message => message.content?.includes('Fixture next final answer.')).length, 1);
   console.log('real Redis + two JVMs: other-user stop denied, peer stop + repeat, same-session reask survives late old task stop');
 }
 
@@ -231,12 +231,18 @@ async function browser() {
           response.url().includes('/api/ragent/agent/v1/stop?taskId=') && response.request().method() === 'POST');
         await stopButton.click();
         assert.equal((await (await stopResponse).json()).code, '0', 'UI stop endpoint accepted task ID');
+        await page.waitForURL(/\/chat\/[^/?#]+/);
+        const conversationURL = page.url();
         await input.fill(next);
         await send.click();
-        await page.getByText(/Fixture deterministic final answer\./).waitFor({ timeout: 20_000 });
+        await page.getByText(/Fixture next final answer\./).waitFor({ timeout: 20_000 });
+        assert.equal(page.url(), conversationURL);
         await page.reload();
-        await page.getByText(/Fixture deterministic final answer\./).waitFor({ timeout: 15_000 });
+        await page.getByText(/Fixture next final answer\./).waitFor({ timeout: 15_000 });
+        assert.equal(page.url(), conversationURL);
         await page.getByText(slow, { exact: true }).waitFor();
+        await page.getByText(next, { exact: true }).waitFor();
+        assert.equal(await page.getByText(/Fixture slow final answer\./).count(), 0);
         await page.screenshot({ path: join(output, `browser-${width}-reload.png`) });
         assert.deepEqual(errors, []);
         console.log(`viewport ${width}, lang=${lang}: login, immediate stop, reask and browser refresh readback`);

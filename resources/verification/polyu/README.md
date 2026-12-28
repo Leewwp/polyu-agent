@@ -1,6 +1,6 @@
 # Local acceptance
 
-Run from a full Git checkout with Docker Compose v2, Python 3.9+, JDK 17,
+Run from a full Git checkout with a local Docker Unix socket, Docker Compose v2, Python 3.9+, JDK 17,
 Node 24, npm and the Chromium host dependencies. On ARM, Docker must
 support running the linux/amd64 RocketMQ image. The first run downloads
 public build dependencies, container images and a locked Chromium version.

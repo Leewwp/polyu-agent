@@ -252,9 +252,10 @@ class Run:
         """, "legacy")
         backup = self.capture([*self.compose_args, "exec", "-T", "db", "pg_dump", "-U", "postgres", "legacy"])
         require(backup.returncode == 0, "pre-upgrade pg_dump failed")
-        for _ in range(2):
+        def migrate():
             for migration in MIGRATIONS:
                 self.sql("upgrade-restore", (ROOT / "resources/database/upgrades/v2.0.0" / migration).read_bytes(), "legacy")
+        migrate()
         preserved = """
             IF NOT EXISTS (SELECT FROM t_agent_message WHERE id='983' AND content='Legacy answer')
                 THEN RAISE EXCEPTION 'legacy message missing'; END IF;
@@ -266,7 +267,10 @@ class Run:
                 VALUES ('984','982','980','983',0,'fixture','ALLOW','done');
             INSERT INTO t_agent_tool_permission (id, role, tool_id, decision)
                 VALUES ('985','user','mcp:fixture','DENY');
-            DO $$ BEGIN
+        """.encode(), "legacy")
+        migrate()
+        self.sql("upgrade-restore", f"""
+            DO $$ BEGIN {preserved}
                 IF NOT EXISTS (SELECT FROM t_agent_tool_call WHERE id='984' AND status='done')
                     OR NOT EXISTS (SELECT FROM t_agent_tool_permission WHERE id='985' AND decision='DENY')
                     THEN RAISE EXCEPTION 'new writes cannot be read'; END IF;
@@ -322,8 +326,21 @@ class Run:
         if runtime.exists():
             shutil.rmtree(runtime)
 
+    def pin_local_docker(self):
+        host = self.env.get("DOCKER_HOST")
+        if not host or self.env.get("DOCKER_CONTEXT"):
+            context = self.capture(["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"])
+            require(context.returncode == 0, "cannot resolve Docker context")
+            host = context.stdout.strip()
+        require(host.startswith("unix:///") and Path(host[7:]).is_socket(),
+                "acceptance requires a local Docker Unix socket")
+        self.env.pop("DOCKER_CONTEXT", None)
+        self.env["DOCKER_HOST"] = host
+
     def execute(self):
         self.stage("es-ik-version", self.es_versions)
+        if not self.args.es_only or self.args.es_platform:
+            self.pin_local_docker()
         if self.args.es_platform:
             self.stage("es-ik-image", self.es_image)
         else:

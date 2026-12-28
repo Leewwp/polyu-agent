@@ -39,7 +39,7 @@ class Model(BaseHTTPRequestHandler):
             seen.add(marker)
         try:
             time.sleep(16 if marker == "slow" else 2)
-            self.chunk({"content": "Fixture deterministic final answer."})
+            self.chunk({"content": f"Fixture {marker} final answer."})
             self.chunk({}, "stop")
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
