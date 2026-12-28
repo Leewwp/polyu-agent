@@ -197,10 +197,9 @@ python3 evaluation/gate_votes/gate_votes.py \
 `evaluation/redteam/corpus_precheck.py`（#649）承担；其报告同样固定 `scope=input_contract_only`，只表示输入
 合同相容，不是质量或验收判定。
 
-
 ## 统一离线回归检查
 
-在仓库任意工作目录使用 Python 3.12 和 pytest 8.3.5 运行：
+使用 Python 3.12 和 pytest 8.3.5，在仓库根目录运行以下命令。若在其他目录运行，请将脚本路径换为绝对路径。
 
 ```bash
 python3 -I -B evaluation/verify_offline.py
@@ -211,24 +210,7 @@ python3 -I -B evaluation/verify_offline.py
 `eval_probe_admin.py selftest`。子进程输出会原样显示；任一命令执行失败、pytest
 未运行测试，或自测汇总缺失、检查数为零、失败数非零，入口都会返回失败。
 
-该检查只覆盖本地确定性测试与合成夹具自测，不启动服务、不访问网络、不下载依赖，
-也不调用模型；它不构成系统质量、权限变更或生产验收结论。
-## 统一离线回归检查
-
-先切换到仓库根目录，再使用 Python 3.12 和 pytest 8.3.5 运行：
-
-```bash
-python3 -I -B evaluation/verify_offline.py
-```
-
-入口使用当前 Python 解释器，从仓库根目录依次运行 `profile_assertion/` 与
-`gate_votes/` 的 pytest 测试，以及 `calibrate_judge_input.py selftest` 和
-`eval_probe_admin.py selftest`。子进程输出会原样显示；任一命令执行失败、pytest
-未运行测试，或自测汇总缺失、检查数为零、失败数非零，入口都会返回失败。
-
-该检查只覆盖本地确定性测试与合成夹具自测，不启动服务、不访问网络、不下载依赖，
-也不调用模型；它不构成系统质量、权限变更或生产验收结论。
-
+这些确定性测试仅使用本地合成夹具，无需联网、模型、服务和凭据。线上质量与生产环境需要另行验证。
 
 ## 采集面口径（重要）
 
