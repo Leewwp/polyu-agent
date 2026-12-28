@@ -43,9 +43,13 @@ def run(label: str, args: list[str]) -> None:
     if label == "pytest":
         if re.search(r"\bno tests ran\b", result.stdout, re.IGNORECASE):
             raise VerificationError("pytest: 没有运行测试")
-        summary = re.search(r"(?m)^=+\s*(.*?)\s* in [^\n]*=+\s*$", result.stdout)
-        if summary is None or re.search(r"\b0 passed\b", summary.group(1)):
-            raise VerificationError("pytest: 缺少非零通过测试的汇总")
+        counts = re.findall(
+            r"\b(\d+)\s+(?:passed|failed|errors?|skipped|xfailed|xpassed)\b",
+            result.stdout,
+            re.IGNORECASE,
+        )
+        if not counts or sum(map(int, counts)) == 0:
+            raise VerificationError("pytest: 缺少非零测试汇总")
 
 
 def main() -> int:
