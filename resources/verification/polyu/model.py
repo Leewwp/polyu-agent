@@ -2,15 +2,16 @@
 import json
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Lock
+from threading import Event, Lock
 
 seen = set()
 seen_lock = Lock()
+release = {kind: Event() for kind in ('slow', 'next')}
 
 
 class Model(BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path not in ("/slow", "/next"):
+        if self.path not in ("/slow", "/next", "/slow-ended", "/next-ended"):
             self.send_error(404)
             return
         with seen_lock:
@@ -18,6 +19,11 @@ class Model(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self):
+        if self.path in ("/release-slow", "/release-next"):
+            release[self.path.split("-")[1]].set()
+            self.send_response(204)
+            self.end_headers()
+            return
         if self.path != "/v1/chat/completions":
             self.send_error(404)
             return
@@ -38,13 +44,20 @@ class Model(BaseHTTPRequestHandler):
         with seen_lock:
             seen.add(marker)
         try:
-            time.sleep(16 if marker == "slow" else 2)
+            if "peer-barrier" in user_text:
+                if not release[marker].wait(timeout=20):
+                    return
+            else:
+                time.sleep(16 if marker == "slow" else 2)
             self.chunk({"content": f"Fixture {marker} final answer."})
             self.chunk({}, "stop")
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
             pass
+        finally:
+            with seen_lock:
+                seen.add(marker + "-ended")
 
     def chunk(self, delta, finish=None):
         body = {"id": "fixture", "object": "chat.completion.chunk", "created": 1,

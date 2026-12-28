@@ -171,7 +171,7 @@ async function api() {
   assert.equal(await ok(`/knowledge-base/docs/${doc.id}/preview`, { cookie: admin }), file);
   console.log('multipart upload, object bytes and markdown preview');
 
-  const first = stream(user, slow);
+  const first = stream(user, slow + ' peer-barrier');
   const { value: meta } = await first.next();
   assert.equal(meta.kind, 'meta');
   const { conversationId, taskId } = meta.data;
@@ -182,17 +182,25 @@ async function api() {
   await stop(user, taskId, true);
   const cancelledFrames = await all(first);
   terminal(cancelledFrames, 'cancel');
-  assert(Date.now() - cancelStart < 8000, 'cross-instance stop must complete before the 16s slow response');
+  assert(Date.now() - cancelStart < 8000, 'cross-instance stop must complete before the model barrier expires');
   assert.doesNotMatch(JSON.stringify(cancelledFrames), /Fixture slow final answer/);
   assert.equal(cancelledFrames.at(-2).data.messageStatus, 'INTERRUPTED');
 
-  const second = stream(user, next, { conversationId, peer: true });
+  const second = stream(user, next + ' peer-barrier', { conversationId, peer: true });
   const { value: newMeta } = await second.next();
   assert.equal(newMeta.kind, 'meta');
   assert.notEqual(newMeta.data.taskId, taskId);
   assert.equal(newMeta.data.conversationId, conversationId);
   await waitFor(async () => (await fetch(`${base}/fixture-model/next`)).status === 204, 'new model request');
   await stop(user, taskId, false);
+  const fixture = (name, method = 'GET') =>
+    fetch(`${base}/fixture-model/${name}`, { method, signal: AbortSignal.timeout(4000) });
+  assert.equal((await fixture('next-ended')).status, 404, 'replacement still active after stale stop');
+  assert.equal((await fixture('slow-ended')).status, 404, 'old reply has not completed');
+  assert.equal((await fixture('release-slow', 'POST')).status, 204);
+  await waitFor(async () => (await fixture('slow-ended')).status === 204, 'old response attempted');
+  assert.equal((await fixture('next-ended')).status, 404);
+  assert.equal((await fixture('release-next', 'POST')).status, 204);
   const secondFrames = await all(second);
   terminal(secondFrames, 'finish');
   assert.equal(secondFrames.at(-2).data.messageStatus, 'NORMAL');
