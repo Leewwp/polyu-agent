@@ -152,12 +152,15 @@ class Run:
         ], timeout=360)
         image = (self.output / "es-ik-image-id").read_text().strip()
         name = self.project + "-ik"
-        created = self.capture(["docker", "create", "--network", "none", "--platform", self.args.es_platform,
-                                "--name", name, "-e", "discovery.type=single-node", "-e", "xpack.security.enabled=false",
-                                "-e", "ES_JAVA_OPTS=-Xms512m -Xmx512m -XX:ActiveProcessorCount=2", image])
-        require(created.returncode == 0, "could not create isolated ES container")
-        cid = created.stdout.strip()
+        owner = f"polyu.verification={self.project}"
+        filters = ["--filter", f"name=^/{name}$", "--filter", f"label={owner}"]
         try:
+            created = self.capture(["docker", "create", "--network", "none", "--platform", self.args.es_platform,
+                                    "--name", name, "--label", owner, "-e", "discovery.type=single-node",
+                                    "-e", "xpack.security.enabled=false",
+                                    "-e", "ES_JAVA_OPTS=-Xms512m -Xmx512m -XX:ActiveProcessorCount=2", image])
+            require(created.returncode == 0, "could not create isolated ES container")
+            cid = created.stdout.strip()
             self.command("es-ik-image-start", ["docker", "start", cid])
             deadline = time.monotonic() + 150
             while time.monotonic() < deadline:
@@ -173,10 +176,15 @@ class Run:
                 time.sleep(3)
             raise Failure("ES did not answer the IK analysis request")
         finally:
-            try:
-                self.command("es-ik-image-logs", ["docker", "logs", "--tail", "80", cid])
-            finally:
-                self.command("es-ik-image-remove", ["docker", "rm", "-fv", cid])
+            owned = self.capture(["docker", "ps", "-aq", "--no-trunc", *filters])
+            require(owned.returncode == 0, "cannot verify ownership of the IK container")
+            for container in owned.stdout.splitlines():
+                try:
+                    self.command("es-ik-image-logs", ["docker", "logs", "--tail", "80", container])
+                finally:
+                    self.command("es-ik-image-remove", ["docker", "rm", "-fv", container])
+            remaining = self.capture(["docker", "ps", "-aq", *filters])
+            require(remaining.returncode == 0 and not remaining.stdout.strip(), "IK container still present")
 
     def build_backend(self):
         switches = ["-o"] if self.args.maven_offline else []
