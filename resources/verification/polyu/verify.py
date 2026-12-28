@@ -93,8 +93,21 @@ class Run:
         path = self.output / f"{name}.log"
         with path.open("ab") as log:
             print(f"$ {' '.join(str(item) for item in argv)}", flush=True, file=sys.stderr)
-            result = subprocess.run(argv, cwd=cwd, env=self.env, input=input_data,
-                                    stdout=log, stderr=subprocess.STDOUT, timeout=timeout)
+            with subprocess.Popen(argv, cwd=cwd, env=self.env, start_new_session=True,
+                                  stdin=subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
+                                  stdout=log, stderr=subprocess.STDOUT) as result:
+                try:
+                    result.communicate(input=input_data, timeout=timeout)
+                except BaseException:
+                    # The Docker CLI can have a separate Compose plugin in its process group.
+                    try:
+                        os.killpg(result.pid, signal.SIGTERM)
+                        time.sleep(1)
+                        os.killpg(result.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    result.wait()
+                    raise
             log.write(f"\nexit={result.returncode}\n".encode())
         require(result.returncode == expected, f"expected exit {expected}, got {result.returncode}; see {path}")
         return path
@@ -416,6 +429,9 @@ class Run:
                     raise
 
     def teardown(self):
+        # Retain the original exception while letting the bounded cleanup finish.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
         try:
             self.compose("cleanup-stack", "logs", "--no-color", timeout=25)
         except (Failure, OSError, subprocess.TimeoutExpired) as exc:
@@ -425,6 +441,8 @@ class Run:
         finally:
             try:
                 result = self.cleanup()
+                time.sleep(1)
+                self.cleanup()
             finally:
                 self.remove_runtime()
         return result

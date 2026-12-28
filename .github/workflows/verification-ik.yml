@@ -7,6 +7,12 @@ on:
       - "resources/verification/polyu/**"
       - "resources/docker/polyu-es-stack-*.Dockerfile"
       - "resources/docker/elasticsearch-analysis-ik-*.zip"
+      - "resources/docker/check-es-plugin-compat.py"
+      - "resources/docker/polyu-es-stack-*.compose.yaml"
+      - ".github/workflows/deploy.yml"
+      - ".github/workflows/es-plugin-compat.yml"
+      - "pom.xml"
+      - "rag/pom.xml"
       - ".github/workflows/verification-ik.yml"
 
 permissions:
