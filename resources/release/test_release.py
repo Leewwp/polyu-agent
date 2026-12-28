@@ -30,6 +30,7 @@ class Fixture(Controller):
         self.live = self.current["inventory"].copy()
         self.errors = []
         self.switches = []
+        self.daemon_ready = True
         self.now = 1000
         self.save({**self.state(), "current": self.current, "monitor_at": self.now, "alert_test": "42-1",
                    "alerts": {"42-1": {"id": "42-1", "synthetic": True, "confirmed": "42-1"}}})
@@ -41,6 +42,9 @@ class Fixture(Controller):
 
     def inventory(self):
         return {svc: {"id": image, "health": "healthy", "status": "running"} for svc, image in self.live.items()}
+
+    def docker_ready(self):
+        return self.daemon_ready
 
     def checked_bundle(self, manifest):
         return self.root
@@ -158,6 +162,36 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual([NEXT], c.switches)
         self.assertEqual(BASE, c.state()["current"]["source"])
 
+    def test_confirmed_origin_failure_has_priority_over_missing_actions_at_the_deadline(self):
+        c = self.controller
+        c.queue()
+        self.assertEqual("warming", self.tick())
+        self.assertEqual("observing", self.tick())
+        c.errors = ["origin"]
+        self.assertEqual("observing", self.tick(release.EXTERNAL_WAIT - 2 * release.INTERVAL))
+        self.assertEqual("observing", self.tick(release.INTERVAL))
+        self.assertEqual("recovery-queued", self.tick(release.INTERVAL))
+        tx = c.state()["tx"]
+        self.assertTrue(tx["reason"].startswith("repeated-origin-failure:"))
+        self.assertEqual("unavailable", tx["last_probe"]["actions"])
+        c.errors.clear()
+        self.assertEqual("recovery-warming", self.tick())
+        self.assertEqual("recovered", self.tick())
+
+    def test_confirmed_origin_failure_at_observation_expiry_overrides_stale_actions_evidence(self):
+        c = self.controller
+        c.queue()
+        self.tick()
+        self.tick()
+        self.external()
+        c.errors = ["origin"]
+        self.assertEqual("observing", self.tick(release.OBSERVATION_LIMIT - 2 * release.INTERVAL))
+        self.assertEqual("observing", self.tick(release.INTERVAL))
+        self.assertEqual("recovery-queued", self.tick(release.INTERVAL))
+        tx = c.state()["tx"]
+        self.assertEqual("unavailable", tx["last_probe"]["actions"])
+        self.assertTrue(tx["reason"].startswith("repeated-origin-failure:"))
+
     def test_stale_or_mismatched_external_evidence_rejected(self):
         c = self.controller
         c.queue()
@@ -241,6 +275,81 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual("frozen", self.tick())
         self.assertEqual("recovering-failed:recovery-attempt-limit", c.state()["tx"]["reason"])
         self.assertEqual([], c.switches)
+
+    def test_interrupted_recovery_waits_for_docker_without_consuming_an_attempt(self):
+        c = self.controller
+        c.queue("recovering")
+        c.live["polyu-app"] = NEXT
+        state = c.state()
+        state["tx"]["recovery_attempts"] = 1
+        c.save(state)
+        c.daemon_ready = False
+        self.assertEqual("recovering", self.tick())
+        deadline = c.now + release.DOCKER_RECOVERY_WAIT
+        self.assertEqual(deadline, c.state()["tx"]["docker_wait_until"])
+        self.assertEqual("recovering", self.tick(60))
+        self.assertEqual(deadline, c.state()["tx"]["docker_wait_until"])
+        self.assertEqual(1, c.state()["tx"]["recovery_attempts"])
+        self.assertEqual([], c.switches)
+        c.daemon_ready = True
+        self.assertEqual("recovery-warming", self.tick(60))
+        self.assertNotIn("docker_wait_until", c.state()["tx"])
+        self.assertEqual(2, c.state()["tx"]["recovery_attempts"])
+        self.assertEqual("recovered", self.tick())
+
+    def test_docker_recovery_wait_expires_without_mutating_containers(self):
+        c = self.controller
+        c.queue("recovering")
+        c.live["polyu-app"] = NEXT
+        c.daemon_ready = False
+        self.assertEqual("recovering", self.tick())
+        self.assertEqual("frozen", self.tick(release.DOCKER_RECOVERY_WAIT))
+        self.assertEqual("recovery-docker-unavailable", c.state()["tx"]["reason"])
+        self.assertEqual([], c.switches)
+
+    def test_inspect_accepts_ghcr_digests_local_ids_and_legacy_tags(self):
+        c = self.controller
+        configured = {svc: f"ghcr.io/fixture/polyu-agent-{name}@sha256:{'d' * 64}" for svc, name in release.IMAGES.items()}
+        configured["polyu-app"] = "sha256:" + "1" * 64
+        configured["polyu-nginx"] = "ghcr.io/fixture/polyu-agent-frontend:" + BASE[:12]
+        cfg = {"services": {svc: {"image": image} for svc, image in configured.items()}}
+        self.assertEqual(configured, c.configured_images(cfg))
+        cfg["services"]["polyu-es"]["image"] = "ghcr.io/fixture/polyu-agent-mcp@sha256:" + "d" * 64
+        with self.assertRaisesRegex(ReleaseError, "invalid-configured-image:polyu-es"):
+            c.configured_images(cfg)
+
+    def test_initial_baseline_requires_exact_historical_registry_digests(self):
+        c = self.controller
+        state = c.state()
+        state["current"] = None
+        c.save(state)
+        expected = {svc: f"ghcr.io/fixture/polyu-agent-{name}@sha256:{'d' * 64}" for svc, name in release.IMAGES.items()}
+        args = (BASE, "fixture", "drill", "42-1", RUN, FRONTEND)
+        with self.assertRaisesRegex(ReleaseError, "baseline-expected-digests-required"):
+            c.baseline(*args)
+        with self.assertRaisesRegex(ReleaseError, "baseline-expected-digests-required"):
+            c.baseline(*args, {**expected, "extra": expected["polyu-es"]})
+        with self.assertRaisesRegex(ReleaseError, "invalid-baseline-expected-digest:polyu-es"):
+            c.baseline(*args, {**expected, "polyu-es": expected["polyu-app"]})
+        c.bundle_directory.mkdir()
+        for file in release.FILES:
+            (c.root / file).write_text("fixture")
+        c.live = {svc: "sha256:" + "a" * 64 for svc in release.SERVICE_ORDER}
+        cfg = {"services": {svc: {"image": ref.split("@", 1)[0] + ":" + BASE[:12]} for svc, ref in expected.items()}}
+
+        def image(configured):
+            repo = configured.rsplit(":", 1)[0]
+            return {"id": "sha256:" + "a" * 64, "revision": BASE,
+                    "digests": [f"{repo}@sha256:{'0' * 64}", f"{repo}@sha256:{'d' * 64}"]}
+
+        with patch.object(c, "env_pin", return_value=FRONTEND), patch.object(c, "config", return_value=cfg), patch.object(c, "image", side_effect=image):
+            wrong = {**expected, "polyu-es": expected["polyu-es"][:-64] + "9" * 64}
+            with self.assertRaisesRegex(ReleaseError, "baseline-image-mismatch:polyu-es"):
+                c.baseline(*args, wrong)
+            self.assertIsNone(c.state()["current"])
+            self.assertEqual([], list(c.bundle_directory.iterdir()))
+            current = c.baseline(*args, expected)
+        self.assertEqual(expected, {svc: entry["ref"] for svc, entry in current["images"].items()})
 
     def test_timer_gap_resets_the_observation_even_with_a_recent_actions_probe(self):
         c = self.controller

@@ -70,6 +70,7 @@ class Drill(release.Controller):
         self.project = f"polyu-release-drill-{secrets.token_hex(4)}"
         self.failed_bundle = None
         self.fail_public = False
+        self.fail_origin = False
         self.fixture_registry = {}
         self.fixture_digests = {}
         self.interrupt_bundle = None
@@ -98,6 +99,8 @@ class Drill(release.Controller):
     def verify_site(self, news, nonce, public=False):
         if public and self.fail_public:
             raise release.ReleaseError("injected-host-public-dns-failure")
+        if not public and self.fail_origin:
+            raise release.ReleaseError("injected-origin-failure")
         port = self.compose(self.root, "port", "polyu-nginx", "8000").rsplit(":", 1)[1]
         try:
             return probe("https://localhost:" + port, news, nonce, origin="127.0.0.1", ca_file=self.root / "cert.pem",
@@ -353,6 +356,22 @@ def main():
             controller.roll(baseline, healthy)
             controller.wait_healthy()
 
+            queue("17-2", healthy)
+            tx = controller.wait_for("observing")
+            controller.fail_origin = True
+            for left in (2, 1, 0):
+                sample_at = tx["since"] + release.EXTERNAL_WAIT - left * release.INTERVAL
+                with patch.object(release.time, "time", return_value=sample_at):
+                    with controller.locked():
+                        controller.tick()
+            failed = controller.state()["tx"]
+            check(failed["phase"] == "recovery-queued" and failed["reason"] == "repeated-origin-failure:injected-origin-failure",
+                  "missing Actions evidence took priority over repeated origin failure")
+            controller.fail_origin = False
+            controller.wait_for("recovered")
+            controller.owned(controller.inventory(), baseline, exact=True)
+            print("PASS: independently confirmed origin regression recovered at the missing-Actions deadline.", flush=True)
+
             queue("18-1", candidate)
             controller.wait_for("warming")
             controller.wait_healthy()
@@ -484,6 +503,12 @@ if __name__ == "__main__":
         worker.project = project
         if sys.argv[1] == "--interrupt-recovery":
             worker.interrupt_bundle = worker.state()["current"]["bundle"]
+        else:
+            with patch.object(worker, "docker_ready", return_value=False), worker.locked():
+                worker.tick()
+            waiting = worker.state()["tx"]
+            check(waiting["phase"] == "recovering" and waiting["recovery_attempts"] == 1 and "docker_wait_until" in waiting,
+                  "restarted worker failed to wait safely for Docker")
         worker.wait_for("recovered")
     else:
         main()

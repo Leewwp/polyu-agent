@@ -40,6 +40,7 @@ INTERVAL = 60
 MAX_SAMPLE_GAP = 2 * INTERVAL
 MIN_HEALTHY_SAMPLES = OBSERVE // INTERVAL
 MAX_RECOVERY_ATTEMPTS = 2
+DOCKER_RECOVERY_WAIT = 180
 MAINTENANCE_APPROVAL_TTL = 3600
 TICK_BUDGET = 600
 MCP_WAIT = 240
@@ -188,6 +189,12 @@ class Controller:
     def docker(self, *args, timeout=30, env=None, data=None):
         return self.command(["docker", *args], timeout, env, data)
 
+    def docker_ready(self):
+        try:
+            return bool(self.docker("info", "--format", "{{.ServerVersion}}", timeout=5))
+        except ReleaseError:
+            return False
+
     def compose(self, bundle, *args, timeout=45, entry=None):
         files = ["-f", str(entry or bundle / FILES[0])]
         if entry is None and bundle != self.root:
@@ -233,6 +240,14 @@ class Controller:
 
     def config(self, bundle):
         return json.loads(self.compose(bundle, "--profile", "*", "config", "--format", "json"))
+
+    def configured_images(self, cfg):
+        configured = {svc: cfg["services"][svc]["image"] for svc in IMAGES}
+        for svc, name in IMAGES.items():
+            repo = r"ghcr\.io/[a-z0-9][a-z0-9-]*/polyu-agent-" + name
+            fail(f"invalid-configured-image:{svc}", valid(configured[svc],
+                 f"(?:sha256:{DIGEST}|{repo}(?::[0-9a-f]{{12,40}}|@sha256:{DIGEST}))"))
+        return configured
 
     def operations_file(self, bundle):
         return encode({"name": self.project, "include": [{
@@ -308,20 +323,27 @@ class Controller:
             raise ReleaseError(("public:" if public else "origin:") + (str(exc) if isinstance(exc, ProbeError)
                                                                       else "probe-unavailable")) from exc
 
-    def baseline(self, source, owner, compatibility, workflow, ident, external):
+    def baseline(self, source, owner, compatibility, workflow, ident, external, expected_digests=None):
         fail("invalid-baseline", valid(source, SHA) and valid(owner, r"[a-z0-9][a-z0-9-]*")
              and valid(compatibility, TOKEN) and valid(workflow, RUN) and valid(ident, RUN) and valid(external, DIGEST))
         state = self.state()
         fail("release-in-progress", not state["tx"] or state["tx"]["phase"] not in ACTIVE)
+        current = state["current"]
+        if current is None or expected_digests is not None:
+            fail("baseline-expected-digests-required", isinstance(expected_digests, dict) and expected_digests.keys() == IMAGES.keys())
+            for svc, name in IMAGES.items():
+                repo = f"ghcr.io/{owner}/polyu-agent-{name}"
+                fail(f"invalid-baseline-expected-digest:{svc}", valid(expected_digests[svc], re.escape(repo) + "@sha256:" + DIGEST))
         fail("release-worker-not-ready", self.worker_ready())
         config_pin = self.env_pin()
         live = self.inventory()
         fail("baseline-unhealthy", self.ready(live))
         cfg = self.config(self.root)
-        current = state["current"]
         if current:
             fail("revalidation-requires-current-baseline", source == current["source"] and workflow == current["build"]
                  and compatibility == current["compatibility"])
+            fail("revalidation-digests-mismatch", expected_digests is None or all(
+                 current["images"][svc]["ref"] == expected_digests[svc] for svc in IMAGES))
             self.bundle_files(current)
             self.verify_operations_file(current)
             self.owned(live, current, exact=True)
@@ -330,13 +352,13 @@ class Controller:
             images = {}
             for svc, name in IMAGES.items():
                 repo = f"ghcr.io/{owner}/polyu-agent-{name}"
+                expected = expected_digests[svc]
                 configured = cfg["services"][svc]["image"]
-                fail(f"baseline-tag-mismatch:{svc}", configured in (f"{repo}:{source[:12]}", f"{repo}:{source}"))
+                fail(f"baseline-tag-mismatch:{svc}", configured in (f"{repo}:{source[:12]}", f"{repo}:{source}", expected))
                 local = self.image(configured)
-                refs = [ref for ref in local["digests"] if valid(ref, re.escape(repo) + "@sha256:" + DIGEST)]
-                fail(f"baseline-image-mismatch:{svc}", local["id"] == live[svc]["id"] and refs
+                fail(f"baseline-image-mismatch:{svc}", local["id"] == live[svc]["id"] and expected in local["digests"]
                      and local["revision"] in (None, source))
-                images[svc] = {"id": local["id"], "ref": sorted(refs)[0]}
+                images[svc] = {"id": local["id"], "ref": expected}
         self.verify_runtime_config(self.root)
         news = self.news(cfg)
         fingerprint = self.verify_site(news, ident)
@@ -570,10 +592,9 @@ class Controller:
             expected = current if recovering else candidate
             started = time.time()
             if phase == "observing":
-                if started >= tx["since"] + OBSERVATION_LIMIT:
-                    self.freeze(state, "release-observation-unconfirmed")
-                    return
                 if started < tx["next_probe"]:
+                    if started >= tx["since"] + OBSERVATION_LIMIT:
+                        self.freeze(state, "release-observation-unconfirmed")
                     return
             self.checked_bundle(expected)
             stamp = f'{tx["id"]}-{int(started)}'
@@ -622,6 +643,16 @@ class Controller:
 
     def resume_recovery(self, state):
         tx = state["tx"]
+        now = time.time()
+        wait_until = tx.get("docker_wait_until")
+        if wait_until is not None and now >= wait_until:
+            self.freeze(state, "recovery-docker-unavailable")
+            return
+        if not self.docker_ready():
+            if wait_until is None:
+                tx["docker_wait_until"] = now + DOCKER_RECOVERY_WAIT
+                self.save(state)
+            return
         current, candidate = state["current"], tx["candidate"]
         self.verify_operations_file(current, candidate)
         base = self.checked_bundle(current)
@@ -643,6 +674,7 @@ class Controller:
             tx.update(phase="recovering", recovery_attempts=attempts + 1)
             self.save(state)
             self.roll(current, candidate)
+        tx.pop("docker_wait_until", None)
         tx.update(phase="recovery-warming", deadline=time.time() + READINESS)
         self.save(state)
 
@@ -669,9 +701,6 @@ class Controller:
         external = read(self.directory / "results" / f'{tx["id"]}.external.json', {})
         tx["external"] = external or None
         deadline = tx["since"] + OBSERVATION_LIMIT
-        if now >= deadline or (not external and now - tx["since"] >= EXTERNAL_WAIT):
-            self.freeze(state, "release-observation-unconfirmed")
-            return True
         observed_at = external.get("at", 0)
         result = external.get("result") if 0 <= now - observed_at <= EXTERNAL_FRESH else None
         previous = tx.get("last_sample_at")
@@ -695,6 +724,8 @@ class Controller:
             tx.update(healthy_since=None, healthy_samples=0)
         if tx["failures"] >= 3:
             self.queue_recovery(state, "repeated-origin-failure:" + local_error)
+        elif now >= deadline or (not external and now - tx["since"] >= EXTERNAL_WAIT):
+            self.freeze(state, "release-observation-unconfirmed")
         elif tx["public_failures"] >= 3:
             self.queue_recovery(state, "public-failure-confirmed-by-actions:" + public_error)
         elif tx["healthy_samples"] >= MIN_HEALTHY_SAMPLES and now - tx["healthy_since"] >= OBSERVE:
@@ -766,7 +797,7 @@ class Controller:
 
     def status(self, tx):
         return {**{key: tx[key] for key in ("id", "phase", "reason", "fingerprint", "external", "last_probe",
-                                          "healthy_samples", "healthy_since", "recovery_attempts") if key in tx},
+                                          "healthy_samples", "healthy_since", "recovery_attempts", "docker_wait_until") if key in tx},
                 "candidate": self.public_manifest(tx["candidate"])}
 
     def acknowledge(self, ident, fingerprint, result):
@@ -809,6 +840,7 @@ def main():
     enroll.add_argument("workflow")
     enroll.add_argument("ident")
     enroll.add_argument("external")
+    enroll.add_argument("--expected-digests-json", type=json.loads)
     evidence = commands.add_parser("maintenance-evidence")
     evidence.add_argument("source")
     evidence.add_argument("workflow")
@@ -845,9 +877,7 @@ def main():
             try:
                 live = controller.inventory()
                 cfg = controller.config(controller.root)
-                configured = {svc: cfg["services"][svc]["image"] for svc in IMAGES}
-                fail("invalid-configured-image", all(valid(ref, r"(?:sha256:[0-9a-f]{64}|ghcr\.io/[a-z0-9-]+/polyu-agent-[a-z-]+:[0-9a-f]{12,40})")
-                                                            for ref in configured.values()))
+                configured = controller.configured_images(cfg)
                 news = controller.news(cfg)
                 origin, origin_error = None, None
                 try:
@@ -889,7 +919,8 @@ def main():
             if args.command == "tick":
                 controller.tick()
             elif args.command == "enroll":
-                print(json.dumps(controller.baseline(args.source, args.owner, args.compatibility, args.workflow, args.ident, args.external)))
+                print(json.dumps(controller.baseline(args.source, args.owner, args.compatibility, args.workflow, args.ident,
+                                                     args.external, args.expected_digests_json)))
             elif args.command == "maintenance-evidence":
                 fail("use-deployment-account", os.geteuid() != 0)
                 print(json.dumps(controller.maintenance_evidence(args.source, args.workflow, args.compatibility)))
