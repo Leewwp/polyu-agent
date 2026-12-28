@@ -102,8 +102,14 @@ class Run:
                     # The Docker CLI can have a separate Compose plugin in its process group.
                     try:
                         os.killpg(result.pid, signal.SIGTERM)
-                        time.sleep(1)
-                        os.killpg(result.pid, signal.SIGKILL)
+                        try:
+                            result.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            os.killpg(result.pid, signal.SIGKILL)
+                        else:
+                            # Reap the leader before checking whether the plugin survived it.
+                            os.killpg(result.pid, 0)
+                            os.killpg(result.pid, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
                     result.wait()
