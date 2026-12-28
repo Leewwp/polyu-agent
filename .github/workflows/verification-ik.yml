@@ -1,0 +1,30 @@
+name: Verification IK runtime
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "resources/verification/polyu/**"
+      - "resources/docker/polyu-es-stack-*.Dockerfile"
+      - "resources/docker/elasticsearch-analysis-ik-*.zip"
+      - "resources/docker/check-es-plugin-compat.py"
+      - "resources/docker/polyu-es-stack-*.compose.yaml"
+      - ".github/workflows/deploy.yml"
+      - ".github/workflows/es-plugin-compat.yml"
+      - "pom.xml"
+      - "rag/pom.xml"
+      - ".github/workflows/verification-ik.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  ik-runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build the Linux image and analyze Chinese text
+        run: resources/verification/polyu/verify --es-only --es-platform linux/amd64
