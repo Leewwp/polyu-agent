@@ -213,7 +213,24 @@ python3 -I -B evaluation/verify_offline.py
 
 该检查只覆盖本地确定性测试与合成夹具自测，不启动服务、不访问网络、不下载依赖，
 也不调用模型；它不构成系统质量、权限变更或生产验收结论。
+## 统一离线回归检查
 
+先切换到仓库根目录，再使用 Python 3.12 和 pytest 8.3.5 运行：
+
+```bash
+python3 -I -B evaluation/verify_offline.py
+```
+
+入口使用当前 Python 解释器，从仓库根目录依次运行 `profile_assertion/` 与
+`gate_votes/` 的 pytest 测试，以及 `calibrate_judge_input.py selftest` 和
+`eval_probe_admin.py selftest`。子进程输出会原样显示；任一命令执行失败、pytest
+未运行测试，或自测汇总缺失、检查数为零、失败数非零，入口都会返回失败。
+
+该检查只覆盖本地确定性测试与合成夹具自测，不启动服务、不访问网络、不下载依赖，
+也不调用模型；它不构成系统质量、权限变更或生产验收结论。
+
+
+## 采集面口径（重要）
 
 chat 链路（生产 agent）检索面 ≠ /rag/eval 漏斗：前者多 KB-only 意图过滤、
 歧义引导门、agent 查询收窄（可多次 search_knowledge）与检索合成 LLM 步骤。

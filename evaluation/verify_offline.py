@@ -34,10 +34,16 @@ def run(label: str, args: list[str]) -> None:
     if result.returncode != 0:
         raise VerificationError(f"{label}: 退出码 {result.returncode}")
     if label.startswith("selftest:"):
-        match = re.search(r"^\[selftest\] [^\n]+: (\d+) checks, (\d+) failed\s*$", result.stdout, re.MULTILINE)
-        if match is None:
-            raise VerificationError(f"{label}: 找不到有效的 selftest 汇总行")
-        checks, failed = map(int, match.groups())
+        suite = label.removeprefix("selftest: ")
+        summaries = re.findall(
+            r"^\[selftest\] ([^\n:]+): (\d+) checks, (\d+) failed\s*$",
+            result.stdout,
+            re.MULTILINE,
+        )
+        expected = [entry for entry in summaries if entry[0] == suite]
+        if len(expected) != 1 or len(summaries) != 1:
+            raise VerificationError(f"{label}: 缺少唯一且匹配的 selftest 汇总行")
+        checks, failed = map(int, expected[0][1:])
         if checks == 0 or failed != 0:
             raise VerificationError(f"{label}: checks={checks}, failed={failed}")
     if label == "pytest":
