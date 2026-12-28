@@ -1,0 +1,42 @@
+server:
+  tomcat:
+    threads:
+      max: 24
+ragent:
+  anonymous:
+    enabled: true
+  eval:
+    enabled: false
+  retention:
+    enabled: false
+agent:
+  sse-timeout-ms: 25000
+  max-concurrent-runs-per-user: 1
+  mcp:
+    servers: []
+  memory:
+    long-term-enabled: false
+    summary-enabled: false
+rag:
+  classifier:
+    enabled: true
+  news:
+    enabled: false
+  calendar:
+    enabled: false
+  search:
+    channels:
+      keyword:
+        enabled: false
+  keyword:
+    type: none
+  storage:
+    s3:
+      endpoint: http://storage:9000
+      access-key: fixture-storage
+      secret-key: fixture-storage-local
+ai:
+  providers:
+    deepseek:
+      url: http://model:8100
+      api-key: fixture-model
