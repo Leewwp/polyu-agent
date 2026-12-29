@@ -154,6 +154,19 @@ class ActionsTest(unittest.TestCase):
         self.assertNotEqual(0, result.returncode)
         self.assertFalse((self.root / "ssh-invoked").exists())
 
+    def test_only_the_dedicated_workflow_can_schedule_the_fixed_monitor_command(self):
+        workflows = RELEASE.parents[1] / ".github" / "workflows"
+        monitor = (workflows / "production-monitor.yml").read_text()
+        deploy = (workflows / "deploy.yml").read_text()
+        self.assertIn("  schedule:\n", monitor)
+        self.assertIn("          OPERATION: monitor\n", monitor)
+        self.assertIn("    environment: production\n", monitor)
+        self.assertIn("        run: bash resources/release/actions.sh\n", monitor)
+        self.assertNotIn("  schedule:\n", deploy)
+        for trigger in ("push", "pull_request", "workflow_dispatch", "workflow_call"):
+            self.assertNotIn(f"  {trigger}:\n", monitor)
+        self.assertNotIn("packages:", monitor)
+
     def test_scheduled_observer_accepts_valid_disabled_news(self):
         sha = self.env["PREVIOUS"]
         env = {**self.env, "GITHUB_SHA": sha, "OPERATION": "monitor", "MONITOR_ENABLED": "enabled", "FIXTURE_OBSERVER": "1"}

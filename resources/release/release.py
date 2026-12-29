@@ -26,6 +26,9 @@ SERVICE_ORDER = (*ROLL, "polyu-es", "polyu-pg", "polyu-redis", "polyu-minio", "p
 FILES = ("polyu-prod.compose.yaml", "schema_pg.sql", "init_data_pg.sql")
 SHA = r"[0-9a-f]{40}"
 DIGEST = r"[0-9a-f]{64}"
+INDEX_MEDIA = {"application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json"}
+MANIFEST_MEDIA = {"application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"}
+BASELINE_PLATFORM = ("linux", "amd64")
 RUN = r"[1-9][0-9]{0,18}-[1-9][0-9]{0,5}"
 TOKEN = r"[A-Za-z0-9-]{1,64}"
 ACTIVE = {"queued", "switching", "warming", "observing", "recovery-queued", "recovering", "recovery-warming", "promoting"}
@@ -260,15 +263,20 @@ class Controller:
                            "--env-file", str(self.env_file), *files, *args, timeout=timeout)
 
     def image(self, ref):
-        fields = "{{json .Id}} {{json .RepoDigests}} {{json .Config}}"
-        decoder = json.JSONDecoder()
-        result = self.docker("image", "inspect", "--format", fields, ref)
-        image_id, rest = decoder.raw_decode(result)
-        details = result[rest:].lstrip()
-        digests, rest = decoder.raw_decode(details)
-        labels = (json.loads(details[rest:]) or {}).get("Labels") or {}
+        image = json.loads(self.docker("image", "inspect", "--format", "{{json .}}", ref))
+        image_id = image.get("Id")
+        labels = (image.get("Config") or {}).get("Labels") or {}
         fail("invalid-image-id", valid(image_id, "sha256:" + DIGEST))
-        return {"id": image_id, "digests": digests or [], "revision": labels.get("org.opencontainers.image.revision")}
+        return {"id": image_id, "digests": image.get("RepoDigests") or [],
+                "revision": labels.get("org.opencontainers.image.revision"), "descriptor": image.get("Descriptor")}
+
+    def running_image_descriptor(self, runtime):
+        cid = runtime.get("container")
+        if not valid(cid, DIGEST):
+            return None
+        container = json.loads(self.docker("container", "inspect", "--format", "{{json .}}", cid))
+        fail("running-image-identity-changed", container.get("Id") == cid and container.get("Image") == runtime["id"])
+        return container.get("ImageManifestDescriptor")
 
     def inventory(self):
         lines = self.docker("ps", "-aq", "--filter", f"label=com.docker.compose.project={self.project}",
@@ -436,15 +444,51 @@ class Controller:
                  and identity.keys() == {"ref", "manifest", "config"} and
                  valid(identity["ref"], re.escape(repo) + "@sha256:" + DIGEST) and
                  all(valid(identity[key], "sha256:" + DIGEST) for key in ("manifest", "config")))
+            index = identity["ref"].split("@", 1)[1]
+            target = {"index": index, "manifest": identity["manifest"], "config": identity["config"]}
             configured = config["services"][service]["image"]
             configured_valid = configured in (f"{repo}:{source[:12]}", f"{repo}:{source}", identity["ref"],
-                                                f'{repo}@{identity["manifest"]}', identity["config"])
+                                                f'{repo}@{identity["manifest"]}', *target.values())
             local = self.image(configured) if configured_valid else {}
-            checks[service] = {"configured_reference": configured_valid,
-                               "configured_config": local.get("id") == identity["config"],
-                               "running_config": live.get(service, {}).get("id") == identity["config"]}
-            images[service] = {"id": identity["config"], "ref": identity["ref"]}
+            runtime = live.get(service, {})
+            local_id, runtime_id = local.get("id"), runtime.get("id")
+            # A single-platform reference may be both the root and the platform manifest.
+            kind = next((key for key in ("config", "manifest", "index") if target[key] == local_id), "unknown")
+            running_kind = next((key for key in ("config", "manifest", "index") if target[key] == runtime_id), "unknown")
+            descriptor = local.get("descriptor")
+            classic = kind == "config" and descriptor is None
+            target_matches = (kind in ("index", "manifest") and isinstance(descriptor, dict)
+                              and descriptor.get("digest") == local_id
+                              and descriptor.get("mediaType") in (INDEX_MEDIA if kind == "index" else MANIFEST_MEDIA))
+            platform = self.running_image_descriptor(runtime) if not classic else None
+            platform_matches = (isinstance(platform, dict) and platform.get("digest") == identity["manifest"]
+                                and platform.get("mediaType") in MANIFEST_MEDIA)
+            if platform_matches and "platform" in platform:
+                details = platform["platform"]
+                platform_matches = (isinstance(details, dict)
+                                    and (details.get("os"), details.get("architecture")) == BASELINE_PLATFORM)
+            verified = configured_valid and local_id == runtime_id and (classic or target_matches and platform_matches)
+            checks[service] = {"configured_reference": configured_valid, "configured_identity": kind,
+                               "running_identity": running_kind, "target_descriptor": target_matches,
+                               "running_platform": platform_matches, "verified": verified}
+            images[service] = {"id": local_id, "ref": identity["ref"]}
         return images, checks
+
+    def image_evidence(self, source, owner, expected):
+        fail("invalid-baseline", valid(source, SHA) and valid(owner, r"[a-z0-9][a-z0-9-]*"))
+        state = self.state()
+        fail("commissioning-existing-enrollment", state["current"] is None)
+        fail("commissioning-production-frozen-or-active", not state["tx"] and not state["freeze"])
+        live = self.inventory()
+        fail("observer-runtime-unhealthy", self.ready(live))
+        self.verify_runtime_config(self.root)
+        _, checks = self.baseline_identity(source, owner, expected, self.config(self.root), live)
+        self.report_image_evidence(checks)
+
+    def report_image_evidence(self, checks):
+        print("PolyUGuide image identity " + json.dumps(checks, separators=(",", ":")), flush=True)
+        for service, check in checks.items():
+            fail(f"baseline-image-mismatch:{service}", check["verified"])
 
     def baseline(self, source, owner, compatibility, workflow, ident, external, expected_digests=None):
         fail("invalid-baseline", valid(source, SHA) and valid(owner, r"[a-z0-9][a-z0-9-]*")
@@ -466,16 +510,14 @@ class Controller:
             if expected_digests is not None:
                 expected, checks = self.baseline_identity(source, owner, expected_digests, cfg, live)
                 fail("revalidation-digests-mismatch", expected == current["images"] and
-                     all(all(row.values()) for row in checks.values()))
+                     all(row["verified"] for row in checks.values()))
             self.bundle_files(current)
             self.verify_operations_file(current)
             self.owned(live, current, exact=True)
             self.validate_local_images(current)
         else:
             images, checks = self.baseline_identity(source, owner, expected_digests, cfg, live)
-            print("PolyUGuide image identity " + json.dumps(checks, separators=(",", ":")), flush=True)
-            for service, verified in checks.items():
-                fail(f"baseline-image-mismatch:{service}", all(verified.values()))
+            self.report_image_evidence(checks)
         self.verify_runtime_config(self.root)
         news = self.news(cfg)
         fingerprint = self.verify_site(news, ident)
@@ -989,6 +1031,10 @@ def main():
         commission.add_argument("source")
         if action == "commission-check":
             commission.add_argument("expected_controller")
+    image_evidence = commands.add_parser("image-evidence")
+    image_evidence.add_argument("source")
+    image_evidence.add_argument("owner")
+    image_evidence.add_argument("expected_digests", type=json.loads)
     enroll = commands.add_parser("enroll")
     enroll.add_argument("source")
     enroll.add_argument("owner")
@@ -1040,6 +1086,9 @@ def main():
             print(json.dumps(controller.commission_verify(args.governance, args.source,
                                                        capture=args.command == "commission-start",
                                                        expected_controller=getattr(args, "expected_controller", None))))
+            return
+        if args.command == "image-evidence":
+            controller.image_evidence(args.source, args.owner, args.expected_digests)
             return
         if args.command == "scheduler-mode":
             print(controller.scheduler())
