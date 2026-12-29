@@ -1,0 +1,169 @@
+name: Rotate production SSH key
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Credential maintenance operation
+        type: choice
+        required: true
+        options:
+          - verify
+          - install
+
+permissions: {}
+
+concurrency:
+  group: rotate-production-ssh
+  cancel-in-progress: false
+
+jobs:
+  rotate:
+    if: >-
+      github.repository == 'Leewwp/polyu-agent' &&
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      (inputs.operation == 'install' || inputs.operation == 'verify')
+    environment:
+      name: production
+      deployment: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+      DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+
+    steps:
+      - name: Pin the production host key
+        env:
+          DEPLOY_HOST_FINGERPRINT: ${{ secrets.DEPLOY_HOST_FINGERPRINT }}
+        run: |
+          set -u
+          umask 077
+          rotation_files="$RUNNER_TEMP/production-ssh-rotation"
+          mkdir "$rotation_files"
+
+          if [[ ! "$DEPLOY_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ||
+                ! "$DEPLOY_USER" =~ ^[a-z_][a-z0-9_-]*$ ||
+                ! "$DEPLOY_HOST_FINGERPRINT" =~ ^SHA256:[a-zA-Z0-9+/]{43}$ ]]; then
+            echo "Production SSH settings are missing or invalid." >&2
+            exit 1
+          fi
+          if ! ssh-keyscan -T 10 -t ed25519,ecdsa,rsa "$DEPLOY_HOST" >"$rotation_files/scanned" 2>/dev/null; then
+            echo "The production SSH host did not respond to the host key check." >&2
+            exit 1
+          fi
+          while IFS= read -r entry; do
+            fingerprint=$(printf '%s\n' "$entry" | ssh-keygen -lf - 2>/dev/null | awk '{ print $2 }')
+            if [[ "$fingerprint" == "$DEPLOY_HOST_FINGERPRINT" ]]; then
+              printf '%s\n' "$entry" >"$rotation_files/known_hosts"
+              break
+            fi
+          done <"$rotation_files/scanned"
+          if [[ ! -s "$rotation_files/known_hosts" ]]; then
+            echo "The production SSH host key did not match its pinned fingerprint." >&2
+            exit 1
+          fi
+
+          cat >"$rotation_files/ssh_config" <<EOF
+          Host production
+              HostName $DEPLOY_HOST
+              User $DEPLOY_USER
+              BatchMode yes
+              IdentitiesOnly yes
+              IdentityAgent none
+              IdentityFile "$rotation_files/identity"
+              PubkeyAuthentication yes
+              PreferredAuthentications publickey
+              UserKnownHostsFile "$rotation_files/known_hosts"
+              GlobalKnownHostsFile /dev/null
+              StrictHostKeyChecking yes
+              UpdateHostKeys no
+              ConnectTimeout 15
+              RequestTTY no
+              ClearAllForwardings yes
+          EOF
+
+      - name: Install the restricted public key
+        if: inputs.operation == 'install'
+        env:
+          DEPLOY_KEY: ${{ secrets.DEPLOY_KEY }}
+          DEPLOY_NEXT_PUBLIC_KEY: ${{ secrets.DEPLOY_NEXT_PUBLIC_KEY }}
+        run: |
+          set -u
+          umask 077
+          rotation_files="$RUNNER_TEMP/production-ssh-rotation"
+          public_key_pattern='^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}$'
+          if [[ -z "$DEPLOY_KEY" || ! "$DEPLOY_NEXT_PUBLIC_KEY" =~ $public_key_pattern ]] ||
+             ! printf '%s\n' "$DEPLOY_NEXT_PUBLIC_KEY" | ssh-keygen -lf - >/dev/null 2>&1; then
+            echo "The current identity or the new ED25519 public key is missing or invalid." >&2
+            exit 1
+          fi
+
+          trap 'rm -f "$rotation_files/identity"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" >"$rotation_files/identity"
+          unset DEPLOY_KEY
+          if ! current_key=$(ssh-keygen -y -P '' -f "$rotation_files/identity" 2>/dev/null); then
+            echo "The current production identity is invalid." >&2
+            exit 1
+          fi
+          read -r key_type key_data _ <<<"$current_key"
+          if [[ "$key_type $key_data" == "$DEPLOY_NEXT_PUBLIC_KEY" ]]; then
+            echo "The new public key already belongs to the current production identity." >&2
+            exit 1
+          fi
+          if ! {
+            printf "public_key='%s'\n" "$DEPLOY_NEXT_PUBLIC_KEY"
+            cat <<'REMOTE'
+          set -eu
+          authorized_keys="$HOME/.ssh/authorized_keys"
+          [[ -O "$authorized_keys" && -f "$authorized_keys" && -w "$authorized_keys" &&
+             ! -L "$authorized_keys" && ! -L "$HOME/.ssh" ]]
+          restricted_entry="restrict $public_key polyu-actions-production"
+          if grep -Fqx -- "$restricted_entry" "$authorized_keys"; then
+            exit 0
+          fi
+          if grep -Fq -- "${public_key#ssh-ed25519 }" "$authorized_keys"; then
+            exit 1
+          fi
+          printf '\n%s\n' "$restricted_entry" >>"$authorized_keys"
+          REMOTE
+          } | ssh -F "$rotation_files/ssh_config" production 'bash -se' >/dev/null 2>&1; then
+            echo "The current identity could not install the restricted public key." >&2
+            exit 1
+          fi
+          echo "The restricted production public key is installed."
+
+      - name: Verify the new identity with a read-only check
+        if: inputs.operation == 'verify'
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_NEXT_PUBLIC_KEY: ${{ secrets.DEPLOY_NEXT_PUBLIC_KEY }}
+        run: |
+          set -u
+          umask 077
+          rotation_files="$RUNNER_TEMP/production-ssh-rotation"
+          if [[ -z "$DEPLOY_SSH_KEY" ]]; then
+            echo "The new production SSH identity is missing." >&2
+            exit 1
+          fi
+
+          trap 'rm -f "$rotation_files/identity"' EXIT
+          printf '%s\n' "$DEPLOY_SSH_KEY" >"$rotation_files/identity"
+          unset DEPLOY_SSH_KEY
+          if ! public_key=$(ssh-keygen -y -P '' -f "$rotation_files/identity" 2>/dev/null); then
+            echo "The new production identity is invalid." >&2
+            exit 1
+          fi
+          read -r key_type key_data _ <<<"$public_key"
+          if [[ "$key_type" != ssh-ed25519 || "$key_type $key_data" != "$DEPLOY_NEXT_PUBLIC_KEY" ]]; then
+            echo "The new identity does not match the public key prepared for installation." >&2
+            exit 1
+          fi
+          if ! ssh -F "$rotation_files/ssh_config" production             'test -d /opt/polyu && test -w /opt/polyu && command -v tar >/dev/null && docker version --format "{{.Server.Version}}" >/dev/null'             >/dev/null 2>&1; then
+            echo "The new identity did not pass the production SSH check." >&2
+            exit 1
+          fi
+          echo "The new identity authenticated and passed the read-only production check."
