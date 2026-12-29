@@ -35,6 +35,15 @@ if tool == "systemctl":
         if "--property=FragmentPath" in args:
             unit = next(name for name in args if name.startswith("dbus."))
             print(os.environ.get("BUS_FRAGMENT", "/usr/lib/systemd/user/" + unit))
+        elif "--property=DropInPaths" in args and os.environ.get("BUS_QUERY_FAIL"):
+            sys.exit(1)
+    elif "show" in args and any(name.startswith("polyu-release.") for name in args):
+        unit = next(name for name in args if name.startswith("polyu-release."))
+        fragment = root / "user" / "systemd" / "user" / unit
+        if fragment.exists() and "--property=FragmentPath" in args:
+            print(fragment)
+        if fragment.exists() and "--property=DropInPaths" in args and os.environ.get("RELOAD_OVERRIDE"):
+            print("/private/override.conf")
     elif "show" in args and "--property=MainPID" in args:
         print("3" if os.environ.get("ACTIVE_UNRELATED") else "0")
     elif "restart" in args:
@@ -45,6 +54,9 @@ if tool == "systemctl":
         (root / "timer-active").unlink(missing_ok=True)
     elif not any(command in args for command in ("show", "show-environment", "daemon-reload", "enable", "start")):
         sys.exit(2)
+elif tool == "systemd-analyze":
+    print(root / "user" / "systemd" / "user")
+    print(root / "vendor" / "systemd" / "user")
 elif tool == "loginctl":
     if "show-user" in args:
         print((root / "linger").read_text().strip())
@@ -81,7 +93,7 @@ class InstallTest(unittest.TestCase):
         fixture = tools / "tool"
         fixture.write_text(f"#!{sys.executable}\n" + TOOLS)
         fixture.chmod(0o700)
-        for command in ("systemctl", "loginctl", "docker", "mv", "flock"):
+        for command in ("systemctl", "systemd-analyze", "loginctl", "docker", "mv", "flock"):
             (tools / command).symlink_to(fixture)
         self.units = self.root / "user" / "systemd" / "user"
         self.units.mkdir(parents=True)
@@ -132,11 +144,43 @@ class InstallTest(unittest.TestCase):
         self.assertIn("other-user-units", result.stderr)
         self.assertEqual((self.root / "linger").read_text(), "no")
 
+    def test_vendor_bus_settings_must_be_readable(self):
+        result = self.install(BUS_QUERY_FAIL="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("other-user-units", result.stderr)
+        self.assertEqual((self.root / "linger").read_text(), "no")
+
+    def test_external_release_unit_dependency_is_left_untouched(self):
+        dependency = self.root / "vendor" / "systemd" / "user" / "polyu-release.timer.wants"
+        dependency.mkdir(parents=True)
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("user-unit-conflict", result.stderr)
+        self.assertTrue(dependency.exists())
+        self.assertEqual((self.root / "linger").read_text(), "no")
+
     def test_unknown_older_systemd_stops_at_version_gate(self):
         result = self.install(SYSTEMD_VERSION="239")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("systemd-compatibility", result.stderr)
         self.assertEqual((self.root / "linger").read_text(), "no")
+
+    def test_existing_unowned_release_unit_is_left_untouched(self):
+        unit = self.units / "polyu-release.timer"
+        unit.write_text("a timer from another owner")
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("ownership record", result.stderr)
+        self.assertEqual(unit.read_text(), "a timer from another owner")
+        self.assertEqual((self.root / "linger").read_text(), "no")
+
+    def test_reloaded_dropin_stops_enable_and_restores_linger(self):
+        result = self.install(RELOAD_OVERRIDE="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("user-unit-reload", result.stderr)
+        self.assertNotIn("/private/override.conf", result.stderr)
+        self.assertEqual((self.root / "linger").read_text(), "no")
+        self.assertFalse((self.units / "polyu-release.timer").exists())
 
     def test_denied_linger_does_not_leave_timer(self):
         result = self.install(LINGER_DENIED="1")

@@ -42,9 +42,9 @@ original_linger=$(loginctl show-user "$EUID" --property=Linger --value)
 vendor_bus() {
     local unit=$1 fragment dropins path
     local -a dropin_paths
-    fragment=$(systemctl --user show "$unit" --property=FragmentPath --value)
+    fragment=$(systemctl --user show "$unit" --property=FragmentPath --value) || return 1
     [[ "$fragment" =~ ^(/usr)?/lib/systemd/user/(dbus\.socket|dbus\.service|dbus-broker\.service)$ ]] || return 1
-    dropins=$(systemctl --user show "$unit" --property=DropInPaths --value)
+    dropins=$(systemctl --user show "$unit" --property=DropInPaths --value) || return 1
     [[ -n "$dropins" ]] || return 0
     read -r -a dropin_paths <<<"$dropins"
     for path in "${dropin_paths[@]}"; do
@@ -70,18 +70,55 @@ if [[ "$original_linger" = no ]]; then
         esac
     done < <(printf '%s\n%s\n' "$units_enabled" "$units_active" | awk 'NF {print $1}' | sort -u)
 fi
+unit_stamp="$state/systemd-units.json"
+unit_hashes() {
+    /usr/bin/python3 - "$units" "$unit_stamp" "$1" <<'PY'
+import hashlib, json, sys, tempfile
+from pathlib import Path
+
+units, stamp = map(Path, sys.argv[1:3])
+hashes = {name: hashlib.sha256((units / name).read_bytes()).hexdigest()
+          for name in ("polyu-release.service", "polyu-release.timer")}
+if sys.argv[3] == "record":
+    with tempfile.NamedTemporaryFile(dir=stamp.parent, mode="w", delete=False) as handle:
+        json.dump(hashes, handle)
+    Path(handle.name).replace(stamp)
+else:
+    sys.exit(json.loads(stamp.read_text()) != hashes)
+PY
+}
+verify_user_units() {
+    local require_loaded=$1 unit path existing files dropins paths
+    paths=$(systemd-analyze --user unit-paths) || return 1
+    [[ -n "$paths" ]] || return 1
+    for unit in polyu-release.service polyu-release.timer; do
+        if ! existing=$(systemctl --user show "$unit" --property=FragmentPath --value 2>/dev/null); then
+            files=$(systemctl --user list-unit-files "$unit" --no-legend --no-pager) || return 1
+            [[ -z "$files" ]] || return 1
+            existing=
+        fi
+        if [[ -n "$existing" ]]; then
+            [[ "$existing" = "$units/$unit" ]] || return 1
+            dropins=$(systemctl --user show "$unit" --property=DropInPaths --value) || return 1
+            [[ -z "$dropins" ]] || return 1
+        elif (( require_loaded == 1 )); then
+            return 1
+        fi
+        [[ ! -L "$units/$unit" ]] || return 1
+        while IFS= read -r path; do
+            [[ "$path" = /* ]] || return 1
+            for suffix in .wants .requires .d; do
+                [[ ! -e "$path/$unit$suffix" && ! -L "$path/$unit$suffix" ]] || return 1
+            done
+        done <<<"$paths"
+    done
+}
 install_stage=user-unit-conflict
-for unit in polyu-release.service polyu-release.timer; do
-    if ! existing=$(systemctl --user show "$unit" --property=FragmentPath --value 2>/dev/null); then
-        files=$(systemctl --user list-unit-files "$unit" --no-legend --no-pager)
-        [[ -z "$files" ]] || stop 'The existing user release unit could not be inspected.'
-        existing=
-    fi
-    if [[ -n "$existing" && "$existing" != "$units/$unit" ]]; then
-        stop 'An existing user release unit is outside the managed path.'
-    fi
-    [[ ! -L "$units/$unit" ]]
-done
+verify_user_units 0 || stop 'A release unit, dependency, or override is outside the managed contract.'
+if [[ -e "$units/polyu-release.service" || -e "$units/polyu-release.timer" ]]; then
+    [[ -f "$unit_stamp" && ! -L "$unit_stamp" ]] && unit_hashes check >/dev/null 2>&1 ||
+        stop 'Existing user release units lack a matching ownership record.'
+fi
 
 install_stage=compose-include
 scratch=$(mktemp -d)
@@ -135,6 +172,7 @@ fi
 for unit in polyu-release.service polyu-release.timer; do
     if [[ -f "$units/$unit" ]]; then cp -- "$units/$unit" "$scratch/$unit"; fi
 done
+if [[ -f "$unit_stamp" ]]; then cp -- "$unit_stamp" "$scratch/unit-stamp"; fi
 receipt="$state/install-$run_id"
 printf 'linger_before=%s\nsystemd=%s\ncompose=%s\n' "$original_linger" "$systemd_version" "$compose_version" > "$receipt"
 /usr/bin/python3 --version >> "$receipt"
@@ -155,6 +193,11 @@ restore() {
                     rm -f -- "$units/$unit" || systemd_restored=0
                 fi
             done
+            if [[ -f "$scratch/unit-stamp" ]]; then
+                mv -f -- "$scratch/unit-stamp" "$unit_stamp" || systemd_restored=0
+            else
+                rm -f -- "$unit_stamp" || systemd_restored=0
+            fi
             systemctl --user daemon-reload || systemd_restored=0
             if (( was_enabled == 1 )); then systemctl --user enable polyu-release.timer || systemd_restored=0; fi
             if (( was_active == 1 )); then systemctl --user start polyu-release.timer || systemd_restored=0; fi
@@ -219,9 +262,13 @@ for unit in polyu-release.service polyu-release.timer; do
     mv -f -- "$units/.$unit-$1" "$units/$unit"
 done
 systemctl --user daemon-reload
+install_stage=user-unit-reload
+verify_user_units 1 || stop 'The reloaded release units have unexpected dependencies or overrides.'
+install_stage=activate-user-timer
 systemctl --user enable polyu-release.timer
 systemctl --user restart polyu-release.timer
 systemctl --user is-active --quiet polyu-release.timer
+unit_hashes record
 installed=1
 printf 'installed=yes\nlinger_after=yes\n' >> "$receipt"
 flock -u 9
