@@ -148,10 +148,13 @@ PY
     enroll)
         github_main
         [[ "$PREVIOUS" =~ ^[0-9a-f]{40}$ && "$COMPATIBILITY" =~ ^[A-Za-z0-9-]{1,64}$ && "$BUILD_RUN" =~ ^[1-9][0-9]{0,18}$ ]]
+        pins=
         before=$(connect "$timer && $program inspect")
         if jq -e '.current == null' <<<"$before" >/dev/null; then
             validate_build "$PREVIOUS"
             deployed_legacy
+            expected=$(python3 -B resources/release/history.py "$GITHUB_REPOSITORY" --run "$BUILD_RUN" --attempt "$build_attempt" --sha "$PREVIOUS")
+            pins="--expected-digests-json '$expected'"
             workflow="$BUILD_RUN-$build_attempt"
         else
             workflow=$(jq -er '.current.build' <<<"$before")
@@ -163,7 +166,7 @@ PY
             echo '::error::The Actions public probe did not confirm the host origin. Review the host and Actions probe results above.'
             exit 1
         fi
-        connect "$program enroll $PREVIOUS $owner $COMPATIBILITY $workflow $run $fingerprint"
+        connect "$program enroll $PREVIOUS $owner $COMPATIBILITY $workflow $run $fingerprint $pins"
         ;;
     alert-test)
         github_main

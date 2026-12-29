@@ -30,6 +30,8 @@ concurrency:
 
 jobs:
   relay:
+    if: github.ref == 'refs/heads/main'
+    environment: production
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -45,17 +47,26 @@ jobs:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
           DEPLOY_KEY: ${{ secrets.DEPLOY_KEY }}
+          HOST_PIN: ${{ secrets.DEPLOY_HOST_FINGERPRINT }}
         run: |
           set -euo pipefail
           GHCR_USER="${GHCR_USER,,}"   # ghcr 仓库名强制小写（deploy.yml meta 同款判例）
           echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
           install -m 600 /dev/null /tmp/deploy-key
           printf '%s\n' "$DEPLOY_KEY" > /tmp/deploy-key
+          trap 'rm -f /tmp/deploy-key /tmp/relay-known /tmp/relay-line' EXIT
+          ssh-keyscan -T 10 "$DEPLOY_HOST" 2>/dev/null | while IFS= read -r line; do
+            printf '%s\n' "$line" > /tmp/relay-line
+            if [[ $(ssh-keygen -lf /tmp/relay-line -E sha256 | awk '{print $2}') == "$HOST_PIN" ]]; then
+              cat /tmp/relay-line >> /tmp/relay-known
+            fi
+          done
+          test -s /tmp/relay-known
           for img in ${IMAGES//,/ }; do
             REF="ghcr.io/$GHCR_USER/polyu-agent-$img:$TAG"
             echo "=== relay $REF ==="
             docker pull "$REF"
-            docker save "$REF" | gzip | ssh -i /tmp/deploy-key -o StrictHostKeyChecking=accept-new \
+            docker save "$REF" | gzip | ssh -i /tmp/deploy-key -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/tmp/relay-known \
               "$DEPLOY_USER@$DEPLOY_HOST" 'gunzip | docker load'
           done
           shred -u /tmp/deploy-key || rm -f /tmp/deploy-key

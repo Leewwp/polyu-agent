@@ -85,6 +85,9 @@ jobs:
         run: bash resources/release/docker-drill.sh
 
   meta:
+    permissions:
+      actions: read
+      contents: read
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (inputs.operation == 'build' || inputs.operation == 'legacy'))
     runs-on: ubuntu-latest
     outputs:
@@ -99,7 +102,7 @@ jobs:
           persist-credentials: false
       - id: lo
         env:
-          BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ENABLED: ${{ vars.POLYU_GUARDED_RELEASE }}
           OPERATION: ${{ inputs.operation }}
         run: |
@@ -111,11 +114,13 @@ jobs:
             fi
             legacy=true
           elif [ "$GITHUB_EVENT_NAME" = push ] && [ "$ENABLED" != enabled ]; then
-            if git diff --quiet "$BEFORE" "$GITHUB_SHA" -- \
+            previous=$(python3 -B resources/release/history.py "$GITHUB_REPOSITORY")
+            git merge-base --is-ancestor "$previous" "$GITHUB_SHA"
+            if git diff --quiet "$previous" "$GITHUB_SHA" -- \
                 pom.xml lombok.config .mvn mvnw framework infra-ai system rag agent bootstrap mcp-server \
-                frontend/src frontend/public frontend/index.html 'frontend/tsconfig*.json' frontend/components.json \
-                .dockerignore resources/format frontend/package.json frontend/package-lock.json 'frontend/vite.config.*' \
-                frontend/tailwind.config.cjs frontend/postcss.config.cjs deploy ':(exclude)deploy/README.md' \
+                frontend \
+                .dockerignore resources/format \
+                deploy ':(exclude)deploy/README.md' \
                 resources/docker/polyu-es-stack-9.4.2.Dockerfile resources/docker/elasticsearch-analysis-ik-9.4.2.zip \
                 resources/database/schema_pg.sql resources/database/init_data_pg.sql; then
               legacy=false
@@ -224,6 +229,7 @@ jobs:
           if-no-files-found: error
 
   legacy-deploy:
+    environment: production
     if: needs.meta.outputs.legacy == 'true'
     concurrency: deploy-production
     runs-on: ubuntu-latest
@@ -251,6 +257,7 @@ jobs:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
           key: ${{ secrets.DEPLOY_KEY }}
+          fingerprint: ${{ secrets.DEPLOY_HOST_FINGERPRINT }}
           script: |
             if [ -f /opt/polyu/release-state/control.json ] && ! /usr/bin/python3 -c \
               'import json, sys; sys.exit(json.load(open("/opt/polyu/release-state/control.json"))["current"] is not None)'; then
@@ -264,6 +271,7 @@ jobs:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
           key: ${{ secrets.DEPLOY_KEY }}
+          fingerprint: ${{ secrets.DEPLOY_HOST_FINGERPRINT }}
           source: "deploy/polyu-prod.compose.yaml"
           target: /opt/polyu/
           strip_components: 1
@@ -274,6 +282,7 @@ jobs:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
           key: ${{ secrets.DEPLOY_KEY }}
+          fingerprint: ${{ secrets.DEPLOY_HOST_FINGERPRINT }}
           source: "resources/database/schema_pg.sql,resources/database/init_data_pg.sql"
           target: /opt/polyu/
           strip_components: 2
@@ -288,6 +297,7 @@ jobs:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
           key: ${{ secrets.DEPLOY_KEY }}
+          fingerprint: ${{ secrets.DEPLOY_HOST_FINGERPRINT }}
           envs: GHCR_USER,GHCR_TOKEN,IMG_TAG
           script: |
             set -e
