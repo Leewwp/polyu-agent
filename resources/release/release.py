@@ -186,6 +186,63 @@ class Controller:
         worker = read(self.worker, {})
         return worker.get("controller") == self.version and 0 <= time.time() - worker["time"] <= WORKER_FRESH
 
+    def scheduler(self):
+        path = self.directory / "scheduler.json"
+        record = {} if path.is_symlink() else read(path, {})
+        mode = record.get("mode")
+        return mode if record.get("controller") == self.version and mode in ("observer", "watchdog") else "unverified"
+
+    def watchdog_ready(self):
+        return self.scheduler() == "watchdog" and self.worker_ready()
+
+    def scheduler_capabilities(self):
+        def succeeds(*argv, user=False):
+            try:
+                env = {"XDG_RUNTIME_DIR": f"/run/user/{os.geteuid()}"} if user else None
+                self.command(argv, 10, env=env)
+                return True
+            except ReleaseError:
+                return False
+
+        return {"cron_active": succeeds("systemctl", "is-active", "--quiet", "cron.service")
+                               or succeeds("systemctl", "is-active", "--quiet", "crond.service"),
+                "atd_available": succeeds("systemctl", "is-active", "--quiet", "atd.service")
+                                 and succeeds("at", "-V") and succeeds("atq"),
+                "user_manager": succeeds("systemctl", "--user", "show-environment", user=True),
+                "worker_timer": succeeds("systemctl", "--user", "is-active", "--quiet", "polyu-release.timer", user=True)}
+
+    def observer_check(self):
+        fail("observer-mode-required", self.scheduler() == "observer")
+        state = self.state()
+        fail("observer-active-rollout", not state["tx"] or state["tx"]["phase"] not in ACTIVE)
+        live = self.inventory()
+        fail("observer-runtime-unhealthy", self.ready(live))
+        self.verify_runtime_config(self.root)
+        if state["current"]:
+            manifest = state["current"]
+            self.checked_bundle(manifest)
+            self.verify_operations_file(manifest)
+            self.owned(live, manifest, exact=True)
+
+    def observer_sample(self, ident, outcome):
+        fail("invalid-observer-sample", self.scheduler() == "observer" and valid(ident, RUN)
+             and outcome in ("healthy", "unhealthy"))
+        state = self.state()
+        prev = state.get("observer_probe") or {}
+        run = tuple(map(int, ident.split("-")))
+        if prev.get("id") and run <= tuple(map(int, prev["id"].split("-"))):
+            return
+        misses = prev.get("misses", 0) + 1 if outcome == "unhealthy" else 0
+        state["observer_probe"] = {"id": ident, "misses": misses}
+        if outcome == "healthy":
+            self.observer_check()
+            state["monitor_at"] = time.time()
+        if misses >= 2 and state["current"] and not state["freeze"]:
+            incident = {"id": ident, "source": state["current"]["source"], "reason": "observer-health-checks-failed"}
+            state["freeze"] = incident
+            state["alerts"].setdefault(ident, {**incident, "synthetic": False})
+        self.save(state)
+
     def docker(self, *args, timeout=30, env=None, data=None):
         return self.command(["docker", *args], timeout, env, data)
 
@@ -379,7 +436,8 @@ class Controller:
             for svc, name in IMAGES.items():
                 repo = f"ghcr.io/{owner}/polyu-agent-{name}"
                 fail(f"invalid-baseline-expected-digest:{svc}", valid(expected_digests[svc], re.escape(repo) + "@sha256:" + DIGEST))
-        fail("release-worker-not-ready", self.worker_ready())
+        observer = self.scheduler() == "observer" and self.monitor_ready(state)
+        fail("release-worker-not-ready", observer or self.watchdog_ready())
         config_pin = self.env_pin()
         live = self.inventory()
         fail("baseline-unhealthy", self.ready(live))
@@ -482,7 +540,7 @@ class Controller:
         state = self.state()
         current = state["current"]
         fail("no-verified-baseline", current is not None)
-        fail("release-worker-not-ready", self.worker_ready())
+        fail("independent-watchdog-required", self.watchdog_ready())
         fail("release-monitor-not-ready", self.monitor_ready(state))
         fail("release-not-armed", self.alert_tested(state))
         fail("release-frozen", not state["freeze"])
@@ -621,6 +679,7 @@ class Controller:
         self.save(state)
 
     def tick(self):
+        fail("independent-watchdog-required", self.scheduler() == "watchdog")
         self.tick_deadline = time.monotonic() + TICK_BUDGET
         try:
             self.advance()
@@ -885,6 +944,7 @@ class Controller:
         write_bytes(self.directory / "results" / f"{ident}.external.json", encode({"result": result, "at": time.time()}))
 
     def repair(self, good, replacement):
+        fail("independent-watchdog-required", self.watchdog_ready())
         state = self.state()
         fail("invalid-repair", valid(good, SHA) and valid(replacement, SHA)
              and replacement not in state["blocked"] and replacement != good and state["current"]
@@ -946,6 +1006,13 @@ def main():
     commands.add_parser("alert-confirmed").add_argument("ident")
     commands.add_parser("monitor-beat")
     commands.add_parser("worker-check")
+    commands.add_parser("watchdog-check")
+    commands.add_parser("scheduler-mode")
+    commands.add_parser("scheduler-capabilities")
+    commands.add_parser("observer-check")
+    observer = commands.add_parser("observer-sample")
+    observer.add_argument("ident")
+    observer.add_argument("outcome")
     repair = commands.add_parser("repair")
     repair.add_argument("good")
     repair.add_argument("replacement")
@@ -959,6 +1026,12 @@ def main():
             print(json.dumps(controller.commission_verify(args.governance, args.source,
                                                        capture=args.command == "commission-start",
                                                        expected_controller=getattr(args, "expected_controller", None))))
+            return
+        if args.command == "scheduler-mode":
+            print(controller.scheduler())
+            return
+        if args.command == "scheduler-capabilities":
+            print(json.dumps(controller.scheduler_capabilities()))
             return
         state = controller.state()
         if args.command == "inspect":
@@ -980,7 +1053,8 @@ def main():
                                   "public_matches_origin": origin is not None and public_error is None,
                                   "transaction": controller.status(state["tx"]) if state["tx"] else None,
                                   "freeze": state["freeze"], "repair": state["repair"],
-                                  "worker_ready": controller.worker_ready(), "monitor_ready": controller.monitor_ready(state),
+                                  "worker_ready": controller.watchdog_ready(), "monitor_ready": controller.monitor_ready(state),
+                                  "scheduler": controller.scheduler(),
                                   "alerts_pending": len(controller.pending_alerts()),
                                   "alert_tested": controller.alert_tested(state), "controller": controller.version}))
             except (KeyError, ValueError) as exc:
@@ -1004,8 +1078,10 @@ def main():
         if args.command == "alert-check":
             print(json.dumps(controller.pending_alerts()))
             return
-        if args.command == "worker-check":
-            fail("release-worker-not-ready", controller.worker_ready())
+        if args.command in ("worker-check", "watchdog-check"):
+            fail("independent-watchdog-required", controller.watchdog_ready())
+            if args.command == "watchdog-check":
+                fail("verified-recovery-baseline-required", state["current"] is not None)
             return
         with controller.locked(wait=False):
             if args.command == "tick":
@@ -1030,7 +1106,12 @@ def main():
             elif args.command == "alert-ack":
                 controller.confirm_alert(args.ident, args.claimant)
             elif args.command == "monitor-beat":
+                fail("independent-watchdog-required", controller.watchdog_ready())
                 controller.record_monitor()
+            elif args.command == "observer-check":
+                controller.observer_check()
+            elif args.command == "observer-sample":
+                controller.observer_sample(args.ident, args.outcome)
     except (ReleaseError, OSError, EOFError, ValueError) as exc:
         parser.exit(1, f"release: {str(exc) if isinstance(exc, ReleaseError) else 'state-or-input-unavailable'}\n")
 

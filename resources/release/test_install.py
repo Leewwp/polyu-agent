@@ -1,4 +1,5 @@
 """Drive user-timer installation through a private host fixture."""
+import json
 import os
 import shutil
 import subprocess
@@ -23,6 +24,20 @@ if tool == "systemctl":
     elif "is-enabled" in args or "is-active" in args:
         if "--user" not in args or not (root / "timer-active").exists():
             sys.exit(1)
+    elif ("list-units" in args and "--all" in args) or (
+            "list-unit-files" in args and "--state=enabled,enabled-runtime" not in args):
+        assert not any(name.startswith("polyu-release.") for name in args)
+        if os.environ.get("UNIT_QUERY_DENIED"):
+            sys.exit(1)
+        if "list-units" in args:
+            print("unrelated.service loaded active running")
+            print("polyu-release.service not-found inactive dead")
+            if "--user" in args and (root / "timer-active").exists():
+                print("polyu-release.timer loaded active waiting")
+        else:
+            print("unrelated.service enabled enabled")
+            if "--system" in args and os.environ.get("INACTIVE_TIMER_ENABLED"):
+                print("polyu-release.timer enabled enabled")
     elif "list-unit-files" in args and "--state=enabled,enabled-runtime" in args:
         print("dbus.socket enabled enabled")
         if os.environ.get("OTHER_UNIT"):
@@ -110,8 +125,8 @@ class InstallTest(unittest.TestCase):
         self.env = {**os.environ, "PATH": f'{tools}:{os.environ["PATH"]}', "INSTALL_FIXTURE": str(self.root),
                     "XDG_CONFIG_HOME": str(self.root / "user")}
 
-    def install(self, **settings):
-        result = subprocess.run(["bash", str(self.script), "42-1"], cwd=self.root, env={**self.env, **settings},
+    def install(self, mode="watchdog", **settings):
+        result = subprocess.run(["bash", str(self.script), "42-1", mode], cwd=self.root, env={**self.env, **settings},
                                 capture_output=True, text=True, timeout=20)
         self.assertEqual(self.unrelated.read_text(), "owned outside release")
         return result
@@ -124,6 +139,30 @@ class InstallTest(unittest.TestCase):
         record = (self.root / "release-state" / "install-42-1").read_text()
         self.assertIn("linger_before=no", record)
         self.assertIn("installed=yes", record)
+
+    def test_observer_installs_without_touching_existing_units_or_linger(self):
+        result = self.install("observer", OTHER_UNIT="1", ACTIVE_UNRELATED="1", LINGER_DENIED="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / "linger").read_text(), "no")
+        self.assertFalse((self.units / "polyu-release.timer").exists())
+        scheduler = json.loads((self.root / "release-state" / "scheduler.json").read_text())
+        self.assertEqual(scheduler["mode"], "observer")
+        self.assertEqual((self.root / ".release-controller" / "current").resolve().name, scheduler["controller"])
+
+    def test_observer_refuses_to_supersede_an_active_worker(self):
+        (self.root / "timer-active").touch()
+        result = self.install("observer")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue((self.root / "timer-active").exists())
+        self.assertFalse((self.root / ".release-controller").exists())
+
+    def test_observer_refuses_unreadable_or_enabled_inactive_release_units(self):
+        for setting in ("UNIT_QUERY_DENIED", "INACTIVE_TIMER_ENABLED"):
+            with self.subTest(setting=setting):
+                result = self.install("observer", **{setting: "1"})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("observer-preflight", result.stderr)
+                self.assertFalse((self.root / ".release-controller").exists())
 
     def test_active_unrelated_unit_prevents_linger_changes(self):
         result = self.install(OTHER_UNIT="1")

@@ -1,6 +1,7 @@
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -30,14 +31,29 @@ elif tool == "ssh":
         print(json.dumps({"current": {"source": "live", "build": "42-7", "images": ["PRIVATE"]},
                           "controller": "controller", "running": {"app": "PRIVATE_CONTAINER"},
                           "configured": {"config": "PRIVATE_CONFIG"}, "fingerprint": "PRIVATE_HASH"}))
+    elif args[-1].endswith("scheduler-mode") and os.environ.get("FIXTURE_OBSERVER"):
+        print("observer")
+    elif args[-1].endswith(" inspect") and os.environ.get("FIXTURE_OBSERVER"):
+        print(json.dumps({"all_healthy": True, "public_matches_origin": True, "fingerprint": "a" * 64, "news": False}))
+    elif " observer-sample " in args[-1] and os.environ.get("FIXTURE_OBSERVER"):
+        Path("observed-sample").write_text(args[-1].split()[-1])
+    elif args[-1].endswith("watchdog-check") and os.environ.get("OBSERVER_DENIES_WATCHDOG"):
+        sys.exit(1)
     elif args[-1].endswith("alert-check"):
         print("[]")
     elif " status " in args[-1]:
         print('{"phase":"verified"}')
 elif tool == "scp":
+    Path("scp-invoked").touch()
     assert args[:1] == ["-F"] and args[-1].startswith("production:")
     request = next(value for value in args if Path(value).name == "request.json")
     shutil.copyfile(request, "captured-request.json")
+elif tool == "python3":
+    if "resources/release/probe.py" in args and os.environ.get("FIXTURE_OBSERVER"):
+        assert "--news" not in args
+        assert args[args.index("--expected") + 1] == "a" * 64
+    else:
+        os.execv(sys.executable, [sys.executable, *args])
 elif tool == "gh":
     if args[0] == "api" and args[1].endswith("/git/ref/heads/main"):
         print(os.environ["FIXTURE_MAIN"])
@@ -70,9 +86,9 @@ class ActionsTest(unittest.TestCase):
         tools = self.root / "bin"
         tools.mkdir()
         fixture = tools / "fixture"
-        fixture.write_text("#!/usr/bin/env python3\n" + TOOLS)
+        fixture.write_text(f"#!{sys.executable}\n" + TOOLS)
         fixture.chmod(0o700)
-        for name in ("gh", "ssh", "scp", "ssh-keygen"):
+        for name in ("gh", "ssh", "scp", "ssh-keygen", "python3"):
             (tools / name).symlink_to(fixture)
         self.env = {**os.environ, "PATH": f"{tools}:{os.environ['PATH']}", "GIT_CONFIG_GLOBAL": "/dev/null",
                     "GIT_CONFIG_SYSTEM": "/dev/null", "GITHUB_REPOSITORY": "fixture/repo", "GITHUB_REPOSITORY_OWNER": "fixture",
@@ -137,6 +153,30 @@ class ActionsTest(unittest.TestCase):
                                 capture_output=True, text=True)
         self.assertNotEqual(0, result.returncode)
         self.assertFalse((self.root / "ssh-invoked").exists())
+
+    def test_scheduled_observer_accepts_valid_disabled_news(self):
+        sha = self.env["PREVIOUS"]
+        env = {**self.env, "GITHUB_SHA": sha, "OPERATION": "monitor", "MONITOR_ENABLED": "enabled", "FIXTURE_OBSERVER": "1"}
+        result = subprocess.run(["bash", str(RELEASE / "actions.sh")], cwd=self.root, env=env,
+                                capture_output=True, text=True)
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertEqual("healthy", (self.root / "observed-sample").read_text())
+
+    def test_observer_mode_does_not_upload_a_release(self):
+        self.env["OBSERVER_DENIES_WATCHDOG"] = "1"
+        result = self.release("frontend.txt")
+        self.assertNotEqual(0, result.returncode)
+        self.assertFalse((self.root / "captured-request.json").exists())
+
+    def test_observer_legacy_dispatch_stops_before_upload(self):
+        head = self.env["PREVIOUS"]
+        env = {**self.env, "GITHUB_SHA": head, "FIXTURE_MAIN": head, "OPERATION": "legacy",
+               "OBSERVER_DENIES_WATCHDOG": "1"}
+        result = subprocess.run(["bash", str(RELEASE / "actions.sh")], cwd=self.root, env=env,
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue((self.root / "ssh-invoked").exists())
+        self.assertFalse((self.root / "scp-invoked").exists())
 
     def test_wrong_pinned_key_stops_before_transport(self):
         self.env["DEPLOY_HOST_PUBLIC_KEYS"] = "ssh-ed25519 WRONG"

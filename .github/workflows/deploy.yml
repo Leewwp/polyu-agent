@@ -45,7 +45,7 @@ on:
         type: choice
         required: true
         default: build
-        options: [build, legacy, inspect, snapshot, install, enroll, monitor, observe, alert-test, alert-ack, release, repair]
+        options: [build, legacy, inspect, snapshot, scheduler-check, install, install-observer, enroll, monitor, observe, alert-test, alert-ack, release, repair]
       previous:
         description: "Full SHA of the currently verified deployment (enroll, release, repair)"
         type: string

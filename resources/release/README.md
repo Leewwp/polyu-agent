@@ -2,16 +2,20 @@
 
 `deploy` 工作流在 main 的发布输入变化时构建镜像。构建结果包含四个 GHCR 摘要和依赖审计是否执行的记录，保护发布复用指定构建。路径覆盖 `frontend/public/`、`frontend/index.html`、前端构建配置、`.dockerignore` 和 `resources/format/`。手动工作流名称显示 `deploy <operation> <SHA>`。
 
-main 推送只准备镜像。监控启用时沿用已核验的生产镜像。监督维护如需使用旧发布入口，须显式启用 `POLYU_LEGACY_RELEASE` 并手动选择 `operation=legacy`。登记保护基线后，旧链拒绝写入。保护发布 `operation=release` 须有独立产品上线授权并显式启用 `POLYU_GUARDED_RELEASE`，且核对主线头、必需检查和上次已验证版本到目标的全部差异。
+main 推送只准备镜像。监控启用时沿用已核验的生产镜像。旧版滚动入口在保护基线下拒绝生产写入。保护发布 `operation=release` 须有独立产品上线授权并显式启用 `POLYU_GUARDED_RELEASE`，且核对主线头、必需检查和上次已验证版本到目标的全部差异。
 
-## 上线前预检与启用
+## 启用观察模式
 
-1. 确认旧发布已完成，准备当前在线版本的完整 SHA 及对应成功 deploy run ID。设置 Actions 的 `production` 环境及 main 分支限制，确保已授权的定时作业可运行。部署、旧版滚动和镜像中继共用上述受限环境。使用环境级 `DEPLOY_HOST`、`DEPLOY_USER`、`DEPLOY_SSH_KEY`，专用密钥完成只读连通性验证后，应撤下仓库级部署密钥，防止历史工作流重新获得写权限。并把通过可信渠道确认的 SSH 主机公钥指纹保存为 `DEPLOY_HOST_FINGERPRINT`，对应的可信公钥列表保存为环境密钥 `DEPLOY_HOST_PUBLIC_KEYS`。SSH 与 SCP 均使用固定主机别名和专用 known_hosts。
-2. 执行 `operation=inspect`。首次安装前也可运行，只读检查会返回容器 ID、启动时间、已运行镜像、Compose 镜像引用、文件指纹及原站和公网探针结果。宿主需要 Linux systemd、Python 3.9+、支持 Compose `include` 的 Docker Compose、curl 和 flock。生产 env 权限为 `0600`。
-3. 执行 `operation=install`。程序和 systemd 用户 timer 由现有部署账户安装及运行。安装先验证现有 Compose 配置和隔离 `include` 夹具，以及 Python 3.9+、systemd 240+、同名系统和用户单位。linger 原为关闭且无其他启用的用户单位时，部署账户可通过非交互 `loginctl` 开启自身 linger。部署账户缺少已有权限或检测到冲突时安装停止。版本、原状态和失败恢复结果保存在宿主私有记录。状态目录仅部署用户可读写。活动发布期间拒绝升级，修改控制器后需重新安装。
-4. 完成隔离恢复演练后执行 `operation=enroll`，传入 `previous`、`build_run` 和已审批的 `compatibility` 标识。登记核对历史 run 的实际滚动步骤、成功构建日志中与标签一致的四个镜像摘要、四个运行镜像、九个常驻容器的 Compose 配置及站点探针。兼容性标识对应批准的现行数据库和 ES 数据格式。
-5. 设 `POLYU_GUARDED_MONITOR=enabled` 开启每 15 分钟的 GitHub 对账。执行 `operation=alert-test` 生成合成事件，由定时巡检在 `Emit guarded release incident` 步骤发出事件回执。调度巡检、`operation=monitor` 和发布前对账会自动核对同一 run/attempt 的告警步骤。`operation=monitor` 可立即执行与定时任务相同的核验；也可用 `operation=alert-ack` 重试事件对账。`inspect` 返回 worker、监控及合成告警的核验状态。GitHub 中的告警记录可机器确认，额外通知取决于仓库的订阅设置。
-6. 执行 `operation=observe`，从独立 Actions 作业每分钟核验公网与原站，在宿主私有目录比对全部九个容器的 ID、启动时间、镜像、实际运行配置及 Compose、env、SQL。内外探针均须通过。Actions 只记录十一组结构化通过状态。
+1. 确认当前生产版本的完整 SHA 和实际滚动成功的 deploy run/attempt。`production` 环境仅允许 main，使用 `DEPLOY_HOST`、`DEPLOY_USER`、`DEPLOY_SSH_KEY`、`DEPLOY_HOST_FINGERPRINT` 和 `DEPLOY_HOST_PUBLIC_KEYS`。
+2. 在安装前运行 `operation=snapshot`，由宿主私下保存九个容器及配置基线。`operation=scheduler-check` 只报告现有 cron、atd、用户管理器和正式 timer 是否可用。
+3. 执行 `operation=install-observer`，安装版本化观察器。它不启动任何宿主服务、不改变 linger 或现有计划任务。保持产品发布与旧滚动的开关关闭。设置 `POLYU_GUARDED_MONITOR=enabled`，GitHub 定时巡检每 15 分钟重新核对生产运行配置、原站及独立公网。
+4. 通过定时巡检后执行 `operation=enroll`，只登记现役版本，传入 `previous`、`build_run` 和已审批的 `compatibility`。登记核对历史实际滚动、四个不可变镜像、九个容器和受保护配置，登记动作不会授予滚动权限。
+5. `operation=alert-test` 生成合成事件。由定时巡检发出事件回执，经批准的私有接收端记录后通过 `operation=alert-ack` 对账。连续两次未通过的巡检会在宿主持久冻结。GitHub 定时巡检不可用时，站点探测及告警可能延迟。观察模式不允许启动新的应用滚动事务。
+6. `operation=observe` 在独立 Actions 作业连续采样至少十分钟。宿主逐次比对同一九容器基线并核对原站，独立作业同时确认公网。公开证据只返回十一组通过状态。
+
+## 独立恢复守护
+
+若要授权应用滚动，先为部署账户安装并验证独立 `systemd --user` 守护。宿主须通过 Python 3.9+、systemd 240+、Compose `include` 真实夹具和现有单位冲突检查。只在条件满足且已有用户权限允许时，通过非交互 `loginctl` 开启该账户的 linger。系统任务会在 GitHub 断开时仍运行；故障恢复能力需要独立验收。之后才允许启用 `POLYU_GUARDED_RELEASE` 并发起受保护发布。旧版滚动不具有守护事务和已验证回退能力，登记基线后仍拒绝使用。
 
 从仓库根目录触发保护发布。已有 main 构建产物缺失时，可先手动调用 `operation=build`。
 
