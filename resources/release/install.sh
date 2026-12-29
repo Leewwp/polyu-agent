@@ -4,25 +4,63 @@ umask 077
 : "${1:?release run ID}"
 [[ "$1" =~ ^[1-9][0-9]{0,18}-[1-9][0-9]{0,5}$ ]]
 (( EUID != 0 ))
-if [[ $(loginctl show-user "$EUID" --property=Linger --value) != yes ]]; then
-    /usr/bin/loginctl --no-ask-password enable-linger "$EUID" || sudo -n /usr/bin/loginctl enable-linger "$EUID"
-    [[ $(loginctl show-user "$EUID" --property=Linger --value) == yes ]]
-fi
-if systemctl is-enabled --quiet polyu-release.timer || systemctl is-active --quiet polyu-release.timer; then
-    echo 'Disable the existing system release timer before installing the deployment user timer.' >&2
-    exit 1
-fi
-export XDG_RUNTIME_DIR="/run/user/$EUID"
-systemctl --user show-environment >/dev/null
+
 root=/opt/polyu
 inbox="$root/.release-inbox/$1"
 state="$root/release-state"
 program="$root/.release-controller"
 units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+export XDG_RUNTIME_DIR="/run/user/$EUID"
+
+systemctl --user show-environment >/dev/null
+for unit in polyu-release.service polyu-release.timer; do
+    if systemctl is-enabled --quiet "$unit" || systemctl is-active --quiet "$unit"; then
+        echo 'An existing system release unit conflicts with the deployment user timer.' >&2
+        exit 1
+    fi
+done
+/usr/bin/python3 -B -c 'import sys; sys.exit(sys.version_info < (3, 9))'
+systemd_version=$(systemctl --version | awk 'NR == 1 {print $2}')
+[[ "$systemd_version" =~ ^[0-9]+$ && "$systemd_version" -ge 240 ]]
+compose_version=$(docker compose version --short)
+[[ -n "$compose_version" ]]
+original_linger=$(loginctl show-user "$EUID" --property=Linger --value)
+[[ "$original_linger" = yes || "$original_linger" = no ]]
+if [[ "$original_linger" = no ]]; then
+    units_enabled=$(systemctl --user list-unit-files --state=enabled,enabled-runtime --no-legend --no-pager)
+    if [[ -n $(awk '$1 != "polyu-release.timer" && NF {print $1}' <<<"$units_enabled") ]]; then
+        echo 'Enabling linger would extend unrelated user units.' >&2
+        exit 1
+    fi
+fi
+for unit in polyu-release.service polyu-release.timer; do
+    if ! existing=$(systemctl --user show "$unit" --property=FragmentPath --value); then
+        files=$(systemctl --user list-unit-files "$unit" --no-legend --no-pager)
+        [[ -z "$files" ]] || exit 1
+        existing=
+    fi
+    if [[ -n "$existing" && "$existing" != "$units/$unit" ]]; then
+        echo 'An existing user release unit is outside the managed path.' >&2
+        exit 1
+    fi
+    [[ ! -L "$units/$unit" ]]
+done
+
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+printf 'services:\n  compat:\n    image: scratch\n' > "$scratch/base.yaml"
+printf 'services:\n  compat:\n    image: compat-probe\n' > "$scratch/override.yaml"
+printf 'include:\n  - path: [base.yaml, override.yaml]\n' > "$scratch/top.yaml"
+[[ $(docker compose -f "$scratch/top.yaml" config --images) = compat-probe ]]
+docker compose --project-name polyu-prod --project-directory "$root" --env-file "$root/polyu-prod.env" \
+    -f "$root/polyu-prod.compose.yaml" config --format json >/dev/null
+
+[[ ! -L "$state" && ! -L "$program" && ! -L "$units" ]]
 install -d -m 0700 "$state" "$state/bundles" "$state/results" "$program"
+mkdir -p -m 0700 "$units"
 exec 9<>"$state/lock"
 flock -n 9
-python3 - "$state" <<'PY'
+/usr/bin/python3 - "$state" <<'PY'
 import json, os, secrets, sys
 from pathlib import Path
 
@@ -40,16 +78,66 @@ if not key.exists():
         os.fsync(f.fileno())
 PY
 stage=$(mktemp -d "$program/.stage.XXXXXXXX")
-trap 'rm -rf -- "$stage"' EXIT
+installed=0
+linger_changed=0
+units_changed=0
+was_enabled=0
+was_active=0
+systemctl --user is-enabled --quiet polyu-release.timer && was_enabled=1
+systemctl --user is-active --quiet polyu-release.timer && was_active=1
+original_current=$(readlink "$program/current" || true)
+if [[ -n "$original_current" ]]; then
+    [[ ${original_current%/*} = "$program" && ${original_current##*/} =~ ^[0-9a-f]{64}$ ]]
+else
+    [[ ! -e "$program/current" ]]
+fi
+for unit in polyu-release.service polyu-release.timer; do
+    if [[ -f "$units/$unit" ]]; then cp -- "$units/$unit" "$scratch/$unit"; fi
+done
+receipt="$state/install-$1"
+printf 'linger_before=%s\nsystemd=%s\ncompose=%s\n' "$original_linger" "$systemd_version" "$compose_version" > "$receipt"
+/usr/bin/python3 --version >> "$receipt"
+restore() {
+    local systemd_restored=1 unit
+    if (( installed == 0 )); then
+        if (( units_changed == 1 )); then
+            systemctl --user disable --now polyu-release.timer >/dev/null 2>&1 || systemd_restored=0
+            if [[ -n "$original_current" ]]; then
+                ln -sfn -- "$original_current" "$program/current" || systemd_restored=0
+            else
+                rm -f -- "$program/current" || systemd_restored=0
+            fi
+            for unit in polyu-release.service polyu-release.timer; do
+                if [[ -f "$scratch/$unit" ]]; then
+                    mv -f -- "$scratch/$unit" "$units/$unit" || systemd_restored=0
+                else
+                    rm -f -- "$units/$unit" || systemd_restored=0
+                fi
+            done
+            systemctl --user daemon-reload || systemd_restored=0
+            if (( was_enabled == 1 )); then systemctl --user enable polyu-release.timer || systemd_restored=0; fi
+            if (( was_active == 1 )); then systemctl --user start polyu-release.timer || systemd_restored=0; fi
+        fi
+        if (( linger_changed == 1 )); then
+            /usr/bin/loginctl --no-ask-password disable-linger "$EUID" >/dev/null 2>&1 || systemd_restored=0
+            [[ $(loginctl show-user "$EUID" --property=Linger --value) = no ]] || systemd_restored=0
+        fi
+        printf 'failure_restored=%s\n' "$systemd_restored" >> "$receipt"
+        if (( systemd_restored == 0 )); then echo 'Deployment user timer restoration requires inspection.' >&2; fi
+    fi
+    rm -rf -- "$stage" "$scratch"
+    rm -f -- "$program/.next-$1" "$units/.polyu-release.service-$1" "$units/.polyu-release.timer-$1"
+}
+trap restore EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 install -m 0644 "$inbox/release.py" "$inbox/probe.py" "$inbox/install.sh" "$stage/"
 version=$(/usr/bin/python3 -B "$stage/release.py" version)
 [[ "$version" =~ ^[0-9a-f]{64}$ ]]
 version_dir="$program/$version"
 if [[ ! -d "$version_dir" ]]; then mv -T "$stage" "$version_dir"; fi
-echo "$version"
 ln -s "$version_dir" "$program/.next-$1"
-mv -Tf "$program/.next-$1" "$program/current"
-mkdir -p -- "$units"
 cat > "$units/.polyu-release.service-$1" <<EOF
 [Unit]
 Description=PolyUGuide guarded release worker
@@ -76,11 +164,21 @@ Unit=polyu-release.service
 [Install]
 WantedBy=timers.target
 EOF
+if [[ "$original_linger" = no ]]; then
+    /usr/bin/loginctl --no-ask-password enable-linger "$EUID"
+    linger_changed=1
+    [[ $(loginctl show-user "$EUID" --property=Linger --value) = yes ]]
+fi
+units_changed=1
+mv -Tf "$program/.next-$1" "$program/current"
 for unit in polyu-release.service polyu-release.timer; do
     mv -f -- "$units/.$unit-$1" "$units/$unit"
 done
 systemctl --user daemon-reload
-flock -u 9
 systemctl --user enable polyu-release.timer
 systemctl --user restart polyu-release.timer
 systemctl --user is-active --quiet polyu-release.timer
+installed=1
+printf 'installed=yes\nlinger_after=yes\n' >> "$receipt"
+flock -u 9
+printf 'Guarded deployment worker installed.\n'

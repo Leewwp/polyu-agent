@@ -8,7 +8,7 @@ main 推送只准备镜像。监控启用时沿用已核验的生产镜像。监
 
 1. 确认旧发布已完成，准备当前在线版本的完整 SHA 及对应成功 deploy run ID。设置 Actions 的 `production` 环境及 main 分支限制，确保已授权的定时作业可运行。部署、旧版滚动和镜像中继共用上述受限环境。使用环境级 `DEPLOY_HOST`、`DEPLOY_USER`、`DEPLOY_SSH_KEY`，专用密钥完成只读连通性验证后，应撤下仓库级部署密钥，防止历史工作流重新获得写权限。并把通过可信渠道确认的 SSH 主机公钥指纹保存为 `DEPLOY_HOST_FINGERPRINT`，对应的可信公钥列表保存为环境密钥 `DEPLOY_HOST_PUBLIC_KEYS`。SSH 与 SCP 均使用固定主机别名和专用 known_hosts。
 2. 执行 `operation=inspect`。首次安装前也可运行，只读检查会返回容器 ID、启动时间、已运行镜像、Compose 镜像引用、文件指纹及原站和公网探针结果。宿主需要 Linux systemd、Python 3.9+、支持 Compose `include` 的 Docker Compose、curl 和 flock。生产 env 权限为 `0600`。
-3. 执行 `operation=install`。程序和 systemd 用户 timer 由现有部署账户安装及运行。安装会检查该账户的 linger，必要时先尝试由账户自身启用，或使用现有权限执行固定的 `/usr/bin/loginctl` 命令。若宿主已有同名系统 timer，应先由运维停用。状态目录仅部署用户可读写。活动发布期间拒绝升级，修改控制器后需重新安装。
+3. 执行 `operation=install`。程序和 systemd 用户 timer 由现有部署账户安装及运行。安装先验证现有 Compose 配置和隔离 `include` 夹具，以及 Python 3.9+、systemd 240+、同名系统和用户单位。linger 原为关闭且无其他启用的用户单位时，部署账户可通过非交互 `loginctl` 开启自身 linger。部署账户缺少已有权限或检测到冲突时安装停止。版本、原状态和失败恢复结果保存在宿主私有记录。状态目录仅部署用户可读写。活动发布期间拒绝升级，修改控制器后需重新安装。
 4. 完成隔离恢复演练后执行 `operation=enroll`，传入 `previous`、`build_run` 和已审批的 `compatibility` 标识。登记核对历史 run 的实际滚动步骤、成功构建日志中与标签一致的四个镜像摘要、四个运行镜像、九个常驻容器的 Compose 配置及站点探针。兼容性标识对应批准的现行数据库和 ES 数据格式。
 5. 设 `POLYU_GUARDED_MONITOR=enabled` 开启每 15 分钟的 GitHub 对账。执行 `operation=alert-test` 生成合成事件，由定时巡检在 `Emit guarded release incident` 步骤发出事件回执。调度巡检、`operation=monitor` 和发布前对账会自动核对同一 run/attempt 的告警步骤。`operation=monitor` 可立即执行与定时任务相同的核验；也可用 `operation=alert-ack` 重试事件对账。`inspect` 返回 worker、监控及合成告警的核验状态。GitHub 中的告警记录可机器确认，额外通知取决于仓库的订阅设置。
 6. 执行 `operation=observe`，从独立 Actions 作业每分钟核验公网与原站，在宿主私有目录比对全部九个容器的 ID、启动时间、镜像、实际运行配置及 Compose、env、SQL。内外探针均须通过。Actions 只记录十一组结构化通过状态。
