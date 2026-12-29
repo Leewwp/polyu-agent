@@ -158,6 +158,10 @@ def main():
         healthy_tag = f"{controller.project}:healthy"
         maintenance_tag = f"{controller.project}:maintenance"
         next_tag = f"{controller.project}:next"
+        fixture_owner = controller.project
+        fixture_refs = {svc: f"ghcr.io/{fixture_owner}/polyu-agent-{name}" for svc, name in release.IMAGES.items()}
+        fixture_tags = {svc: f"{ref}:{'a' * 12}" for svc, ref in fixture_refs.items()}
+        fixture_digests = {svc: f"{ref}@sha256:{'a' * 64}" for svc, ref in fixture_refs.items()}
         try:
             context = root / "fixture"
             context.mkdir()
@@ -174,11 +178,13 @@ def main():
                 subprocess.run(["docker", "build", "--tag", tag, "--label", "org.opencontainers.image.revision=" + sha,
                                 "--build-arg", "VERSION=" + tag.split(":")[1],
                                 str(context)], check=True, capture_output=True, timeout=180)
+            for tag in fixture_tags.values():
+                controller.docker("tag", base_tag, tag)
             roles = {"polyu-nginx": "gateway", "polyu-app": "app"}
             services = {}
             for service in release.SERVICE_ORDER:
                 service_cfg = {
-                    "image": base_tag, "init": True, "command": ["python", "/server.py", roles.get(service, "worker")],
+                    "image": fixture_tags.get(service, base_tag), "init": True, "command": ["python", "/server.py", roles.get(service, "worker")],
                     "healthcheck": {"test": ["CMD", "python", "-c", "import socket; socket.create_connection(('localhost',8000),2)"],
                                     "interval": "1s", "timeout": "2s", "retries": 30},
                 }
@@ -215,7 +221,6 @@ def main():
                 return controller.manifest(bundle, {"source": sha, "build": "11-1", "compatibility": "drill"},
                                            images, pinned, True)
 
-            baseline = prepare("baseline", "a" * 40, baseline_id)
             healthy = prepare("healthy", "c" * 40, controller.image(healthy_tag)["id"])
             healthy["operations_managed"] = True
             first = controller.verify_site(True, "drill-baseline")
@@ -230,11 +235,13 @@ def main():
                                  "deadline": release.time.time() + 120})
                 controller.save(state)
 
-            state = controller.state()
             controller.heartbeat()
-            controller.save({**state, "current": baseline, "monitor_at": release.time.time(), "alert_test": "11-1",
+            controller.fixture_digests[baseline_id] = list(fixture_digests.values())
+            controller.baseline("a" * 40, fixture_owner, "drill", "11-1", "11-2", first, fixture_digests)
+            state = controller.state()
+            baseline = state["current"]
+            controller.save({**state, "alert_test": "11-1",
                              "alerts": {"11-1": {"id": "11-1", "synthetic": True, "confirmed": "11-1"}}})
-            controller.baseline(baseline["source"], "fixture", "drill", "11-1", "11-2", first)
             controller.record_monitor()
             controller.tick()
             check(controller.inventory() == inventory and controller.state()["tx"] is None,
@@ -496,7 +503,7 @@ def main():
         finally:
             if (root / release.FILES[0]).exists():
                 controller.compose(root, "down", "--remove-orphans", timeout=120)
-            for tag in (base_tag, broken_tag, healthy_tag, maintenance_tag, next_tag):
+            for tag in (*fixture_tags.values(), base_tag, broken_tag, healthy_tag, maintenance_tag, next_tag):
                 subprocess.run(["docker", "image", "rm", tag], capture_output=True, timeout=30)
 
 
