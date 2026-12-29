@@ -244,11 +244,25 @@ def main():
             governance = "d" * 40
             check(controller.commission_verify(governance, "a" * 40, capture=True)["services"] == 9,
                   "commissioning snapshot did not include every runtime service")
+            scheduler_file = controller.directory / "scheduler.json"
+            release.write_bytes(scheduler_file, release.encode({"mode": "observer", "controller": controller.version}))
             controller.heartbeat()
+            controller.observer_sample("11-3", "healthy")
             controller.fixture_digests[baseline_id] = list(fixture_digests.values())
             controller.baseline("a" * 40, fixture_owner, "drill", "11-1", "11-2", first, fixture_digests)
             state = controller.state()
             baseline = state["current"]
+            check(state["current"]["source"] == "a" * 40 and controller.scheduler() == "observer"
+                  and not controller.watchdog_ready(), "observer enrollment must not enable the watchdog")
+            try:
+                controller.stage("12-99", "fixture", "fixture-token")
+            except release.ReleaseError as exc:
+                check(str(exc) == "independent-watchdog-required", "observer staging lacked a scheduler fence")
+            else:
+                raise RuntimeError("observer enrollment permitted an application rollout")
+            check(controller.inventory() == inventory, "observer enrollment changed production fixture containers")
+            print("PASS: scheduled observer registered the existing runtime without acquiring rollout permission.", flush=True)
+            release.write_bytes(scheduler_file, release.encode({"mode": "watchdog", "controller": controller.version}))
             controller.save({**state, "alert_test": "11-1",
                              "alerts": {"11-1": {"id": "11-1", "synthetic": True, "confirmed": "11-1"}}})
             controller.record_monitor()

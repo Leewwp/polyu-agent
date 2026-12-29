@@ -22,6 +22,7 @@ class Fixture(Controller):
         super().__init__(root)
         self.directory.mkdir()
         (self.directory / "results").mkdir()
+        release.write_bytes(self.directory / "scheduler.json", release.encode({"mode": "watchdog", "controller": self.version}))
         self.current, self.candidate = [
             {"source": version, "news": True, "images": {},
              "inventory": {svc: version if svc in release.ROLL else BASE for svc in release.SERVICE_ORDER}}
@@ -108,6 +109,31 @@ class ReleaseTest(unittest.TestCase):
                 c.stage(RUN, "polyu", "fixture")
         self.assertIsNone(c.state()["tx"])
         self.assertEqual([], c.switches)
+
+    def test_observer_does_not_adopt_even_a_recent_watchdog_heartbeat(self):
+        c = self.controller
+        release.write_bytes(c.directory / "scheduler.json", release.encode({"mode": "observer", "controller": c.version}))
+        self.assertTrue(c.worker_ready())
+        self.assertFalse(c.watchdog_ready())
+        with self.assertRaisesRegex(ReleaseError, "independent-watchdog-required"):
+            c.stage(RUN, "polyu", "fixture")
+        with self.assertRaisesRegex(ReleaseError, "independent-watchdog-required"):
+            c.repair(BASE, NEXT)
+        with self.assertRaisesRegex(ReleaseError, "observer-cannot-run-watchdog"):
+            c.tick()
+        self.assertIsNone(c.state()["tx"])
+        self.assertFalse(c.switches)
+
+    def test_observer_deduplicates_failure_and_persists_freeze_without_switching(self):
+        c = self.controller
+        release.write_bytes(c.directory / "scheduler.json", release.encode({"mode": "observer", "controller": c.version}))
+        c.observer_sample("50-1", "unhealthy")
+        c.observer_sample("50-1", "unhealthy")
+        self.assertIsNone(c.state()["freeze"])
+        c.observer_sample("51-1", "unhealthy")
+        self.assertEqual(c.state()["freeze"]["reason"], "observer-health-checks-failed")
+        self.assertEqual(len(c.pending_alerts()), 1)
+        self.assertFalse(c.switches)
 
     def test_queued_release_expired_without_switch(self):
         c = self.controller

@@ -19,6 +19,65 @@ state="$root/release-state"
 program="$root/.release-controller"
 units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 export XDG_RUNTIME_DIR="/run/user/$EUID"
+mode=${2:-watchdog}
+[[ "$mode" = watchdog || "$mode" = observer ]] || stop 'Unknown installation mode.'
+
+if [[ "$mode" = observer ]]; then
+    install_stage=observer-preflight
+    /usr/bin/python3 -B -c 'import sys; sys.exit(sys.version_info < (3, 9))'
+    for unit in polyu-release.service polyu-release.timer; do
+        if systemctl is-active --quiet "$unit" || systemctl --user is-active --quiet "$unit"; then
+            stop 'An independent release worker is already active.'
+        fi
+    done
+    [[ ! -L "$state" && ! -L "$program" ]] || stop 'The observer path is not private.'
+    install -d -m 0700 "$state" "$state/bundles" "$state/results" "$program"
+    exec 9<>"$state/lock"
+    flock -n 9
+    install_stage=observer-state
+    /usr/bin/python3 -B - "$state" <<'PY'
+import json, os, secrets, sys
+from pathlib import Path
+
+state = Path(sys.argv[1])
+for name in ("scheduler.json", "control.json", "config.key"):
+    if (state / name).is_symlink():
+        sys.exit("An observer state path is not private.")
+scheduler = state / "scheduler.json"
+if scheduler.exists() and json.loads(scheduler.read_text()).get("mode") != "observer":
+    sys.exit("The independent watchdog requires separate migration.")
+control = state / "control.json"
+if control.exists():
+    tx = json.loads(control.read_text()).get("tx")
+    if tx and tx["phase"] not in ("aborted", "frozen", "recovered", "verified"):
+        sys.exit("A release transaction is active.")
+key = state / "config.key"
+if not key.exists():
+    with key.open("xb") as handle:
+        handle.write(secrets.token_bytes(32))
+        handle.flush()
+        os.fsync(handle.fileno())
+PY
+    install_stage=observer-install
+    observer_stage=$(mktemp -d "$program/.observer.XXXXXXXX")
+    trap 'rm -rf -- "$observer_stage"; rm -f -- "$program/.next-$run_id" "$state/.scheduler-$run_id"' EXIT
+    install -m 0644 "$inbox/release.py" "$inbox/probe.py" "$inbox/install.sh" "$observer_stage/"
+    version=$(/usr/bin/python3 -B "$observer_stage/release.py" version)
+    [[ "$version" =~ ^[0-9a-f]{64}$ ]]
+    [[ ! -L "$program/$version" ]]
+    if [[ ! -d "$program/$version" ]]; then mv -T "$observer_stage" "$program/$version"; fi
+    if [[ -e "$program/current" || -L "$program/current" ]]; then
+        existing=$(readlink "$program/current")
+        [[ ${existing%/*} = "$program" && ${existing##*/} =~ ^[0-9a-f]{64}$ ]] ||
+            stop 'The existing controller is outside the managed path.'
+    fi
+    ln -s "$program/$version" "$program/.next-$run_id"
+    printf '{"mode":"observer","controller":"%s"}\n' "$version" > "$state/.scheduler-$run_id"
+    mv -Tf -- "$state/.scheduler-$run_id" "$state/scheduler.json"
+    mv -Tf -- "$program/.next-$run_id" "$program/current"
+    printf 'Guarded deployment observer installed.\n'
+    exit 0
+fi
 
 install_stage=user-systemd
 systemctl --user show-environment >/dev/null 2>&1
@@ -173,6 +232,7 @@ for unit in polyu-release.service polyu-release.timer; do
     if [[ -f "$units/$unit" ]]; then cp -- "$units/$unit" "$scratch/$unit"; fi
 done
 if [[ -f "$unit_stamp" ]]; then cp -- "$unit_stamp" "$scratch/unit-stamp"; fi
+if [[ -f "$state/scheduler.json" ]]; then cp -- "$state/scheduler.json" "$scratch/scheduler"; fi
 receipt="$state/install-$run_id"
 printf 'linger_before=%s\nsystemd=%s\ncompose=%s\n' "$original_linger" "$systemd_version" "$compose_version" > "$receipt"
 /usr/bin/python3 --version >> "$receipt"
@@ -198,6 +258,11 @@ restore() {
             else
                 rm -f -- "$unit_stamp" || systemd_restored=0
             fi
+            if [[ -f "$scratch/scheduler" ]]; then
+                mv -f -- "$scratch/scheduler" "$state/scheduler.json" || systemd_restored=0
+            else
+                rm -f -- "$state/scheduler.json" || systemd_restored=0
+            fi
             systemctl --user daemon-reload || systemd_restored=0
             if (( was_enabled == 1 )); then systemctl --user enable polyu-release.timer || systemd_restored=0; fi
             if (( was_active == 1 )); then systemctl --user start polyu-release.timer || systemd_restored=0; fi
@@ -210,7 +275,7 @@ restore() {
         if (( systemd_restored == 0 )); then echo 'Deployment user timer restoration requires inspection.' >&2; fi
     fi
     rm -rf -- "$stage" "$scratch"
-    rm -f -- "$program/.next-$run_id" "$units/.polyu-release.service-$run_id" "$units/.polyu-release.timer-$run_id"
+    rm -f -- "$program/.next-$run_id" "$units/.polyu-release.service-$run_id" "$units/.polyu-release.timer-$run_id" "$state/.scheduler-$run_id"
 }
 trap restore EXIT
 trap 'exit 130' INT
@@ -269,6 +334,8 @@ systemctl --user enable polyu-release.timer
 systemctl --user restart polyu-release.timer
 systemctl --user is-active --quiet polyu-release.timer
 unit_hashes record
+printf '{"mode":"watchdog","controller":"%s"}\n' "$version" > "$state/.scheduler-$run_id"
+mv -Tf -- "$state/.scheduler-$run_id" "$state/scheduler.json"
 installed=1
 printf 'installed=yes\nlinger_after=yes\n' >> "$receipt"
 flock -u 9

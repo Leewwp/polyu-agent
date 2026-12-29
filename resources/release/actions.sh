@@ -129,9 +129,19 @@ print((directory / "release.py").read_text())
 PY
 }
 
+verified_site() {
+    local report fingerprint news
+    report=$(connect "$program inspect") || return 1
+    jq -e '.all_healthy and .public_matches_origin' <<<"$report" >/dev/null || return 1
+    fingerprint=$(jq -er '.fingerprint' <<<"$report") || return 1
+    news=$(jq -er '.news' <<<"$report") || return 1
+    public_probe "$run-monitor" "$fingerprint" "$news" >/dev/null
+}
+
 case "$OPERATION" in
     legacy)
         github_main
+        connect "$program watchdog-check" >/dev/null
         connect "test ! -f $root/release-state/control.json || /usr/bin/python3 -c 'import json, sys; sys.exit(json.load(open(\"$root/release-state/control.json\"))[\"current\"] is not None)'" \
             >/dev/null || { echo 'Guarded release is enrolled or unavailable.' >&2; exit 1; }
         upload deploy/polyu-prod.compose.yaml resources/database/schema_pg.sql resources/database/init_data_pg.sql
@@ -146,6 +156,10 @@ case "$OPERATION" in
         checkout_controller commission-start "$GITHUB_SHA" "$PREVIOUS" |
             jq -c '{source, runtime_unchanged, services}' | sed 's/^/PolyUGuide snapshot /'
         ;;
+    scheduler-check)
+        checkout_controller scheduler-capabilities | jq -c '{cron_active, atd_available, user_manager, worker_timer}' |
+            sed 's/^/PolyUGuide scheduler /'
+        ;;
     inspect)
         snapshot=null
         if [[ -n "$PREVIOUS" ]]; then
@@ -157,13 +171,15 @@ case "$OPERATION" in
         report=$(checkout_controller inspect)
         jq -c --argjson snapshot "$snapshot" '{snapshot: $snapshot, current: (if .current then .current | {source, build} else null end), all_healthy,
                 public_matches_origin, transaction: (if .transaction then .transaction | {id, phase} else null end),
-                frozen: (.freeze != null), worker_ready, monitor_ready, alert_tested, alerts_pending, controller}'             <<<"$report" | sed 's/^/PolyUGuide inspection /'
+                frozen: (.freeze != null), scheduler, worker_ready, monitor_ready, alert_tested, alerts_pending, controller}'             <<<"$report" | sed 's/^/PolyUGuide inspection /'
         ;;
-    install)
+    install|install-observer)
         github_main
+        mode=watchdog
+        if [[ "$OPERATION" = install-observer ]]; then mode=observer; fi
         upload resources/release/install.sh resources/release/release.py resources/release/probe.py
-        if connect "/usr/bin/bash $inbox/install.sh $run" > "$local_tmp/monitor-install.log" 2>&1; then
-            echo 'Guarded deployment worker installed.'
+        if connect "/usr/bin/bash $inbox/install.sh $run $mode" > "$local_tmp/monitor-install.log" 2>&1; then
+            printf 'Guarded deployment %s installed.\n' "$mode"
         else
             sed -n -E 's/^(PolyUGuide monitor install failed at [a-z-]+\.).*/\1/p' "$local_tmp/monitor-install.log"
             echo 'Guarded deployment worker installation did not complete.' >&2
@@ -174,7 +190,13 @@ case "$OPERATION" in
         github_main
         [[ "$PREVIOUS" =~ ^[0-9a-f]{40}$ && "$COMPATIBILITY" =~ ^[A-Za-z0-9-]{1,64}$ && "$BUILD_RUN" =~ ^[1-9][0-9]{0,18}$ ]]
         pins=
-        before=$(connect "$timer && $program inspect")
+        mode=$(connect "$program scheduler-mode")
+        if [[ "$mode" = observer ]]; then
+            connect "$program observer-check"
+            before=$(connect "$program inspect")
+        else
+            before=$(connect "$timer && $program worker-check && $program inspect")
+        fi
         if jq -e '.current == null' <<<"$before" >/dev/null; then
             validate_build "$PREVIOUS"
             deployed_legacy
@@ -204,11 +226,17 @@ case "$OPERATION" in
     monitor)
         [[ "$MONITOR_ENABLED" == enabled ]]
         reconcile_incidents true
-        connect "$timer && $program worker-check"
-        report=$(connect "$program inspect")
-        jq -e '.all_healthy and .public_matches_origin' <<<"$report" >/dev/null
-        public_probe "$run-monitor" "$(jq -er '.fingerprint' <<<"$report")" "$(jq -r '.news' <<<"$report")" >/dev/null
-        connect "$program monitor-beat"
+        mode=$(connect "$program scheduler-mode")
+        if [[ "$mode" = observer ]]; then
+            outcome=unhealthy
+            if connect "$program observer-check" && verified_site; then outcome=healthy; fi
+            connect "$program observer-sample $run $outcome"
+            [[ "$outcome" = healthy ]]
+        else
+            connect "$timer && $program worker-check"
+            verified_site
+            connect "$program monitor-beat"
+        fi
         ;;
     observe)
         [[ "$MONITOR_ENABLED" == enabled && "$PREVIOUS" =~ ^[0-9a-f]{40}$ ]]
@@ -216,9 +244,10 @@ case "$OPERATION" in
         [[ "$version" =~ ^[0-9a-f]{64}$ ]]
         for sample in {0..10}; do
             receipt=$(connect "$program commission-check $GITHUB_SHA $PREVIOUS $version")
-            report=$(connect "$timer && $program inspect")
+            report=$(connect "$program inspect")
             jq -e '.current and .all_healthy and .public_matches_origin and .alert_tested and
-                   .worker_ready and .monitor_ready and (.alerts_pending == 0) and
+                   ((.scheduler == "observer") or (.scheduler == "watchdog" and .worker_ready)) and
+                   .monitor_ready and (.alerts_pending == 0) and
                    (.freeze == null) and (.transaction == null)' <<<"$report" >/dev/null
             fingerprint=$(jq -er '.fingerprint' <<<"$report")
             public_probe "$run-observation-$sample" "$fingerprint" "$(jq -r '.news' <<<"$report")" >/dev/null
@@ -234,6 +263,7 @@ case "$OPERATION" in
         connect "$program repair $PREVIOUS $TARGET"
         ;;
     release)
+        connect "$program watchdog-check" >/dev/null
         [[ "$PREVIOUS" =~ ^[0-9a-f]{40}$ && "$TARGET" == "$GITHUB_SHA" && "$TARGET" != "$PREVIOUS" ]]
         [[ "$COMPATIBILITY" =~ ^[A-Za-z0-9-]{1,64}$ ]]
         reconcile_incidents false

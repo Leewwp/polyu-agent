@@ -30,6 +30,8 @@ elif tool == "ssh":
         print(json.dumps({"current": {"source": "live", "build": "42-7", "images": ["PRIVATE"]},
                           "controller": "controller", "running": {"app": "PRIVATE_CONTAINER"},
                           "configured": {"config": "PRIVATE_CONFIG"}, "fingerprint": "PRIVATE_HASH"}))
+    elif args[-1].endswith("watchdog-check") and os.environ.get("OBSERVER_DENIES_WATCHDOG"):
+        sys.exit(1)
     elif args[-1].endswith("alert-check"):
         print("[]")
     elif " status " in args[-1]:
@@ -137,6 +139,12 @@ class ActionsTest(unittest.TestCase):
                                 capture_output=True, text=True)
         self.assertNotEqual(0, result.returncode)
         self.assertFalse((self.root / "ssh-invoked").exists())
+
+    def test_observer_mode_does_not_upload_a_release(self):
+        self.env["OBSERVER_DENIES_WATCHDOG"] = "1"
+        result = self.release("frontend.txt")
+        self.assertNotEqual(0, result.returncode)
+        self.assertFalse((self.root / "captured-request.json").exists())
 
     def test_wrong_pinned_key_stops_before_transport(self):
         self.env["DEPLOY_HOST_PUBLIC_KEYS"] = "ssh-ed25519 WRONG"
