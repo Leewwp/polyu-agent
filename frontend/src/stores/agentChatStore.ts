@@ -42,6 +42,7 @@ interface AgentChatState {
   conversationStates: Record<string, AgentConversationState>;
   currentSessionId: string | null;
   messages: AgentMessage[];
+  composerDraft: string;
   // #140 旧内容清零（N6）：messages 归属的会话——与 messages 同一 set 原子同置；
   // 页面只在 messagesSessionId===URL sessionId 时渲染消息列，深链归属确认前
   // 与切换加载期间都不再闪现上一会话正文
@@ -85,6 +86,7 @@ interface AgentChatState {
   startNewChat: () => void;
   updateSessionTitle: (sessionId: string, title: string) => void;
   setDraft: (text: string) => void;
+  setComposerDraft: (value: string, sessionId?: string) => void;
   toggleBlockOpen: (messageId: string, blockId: number) => void;
   sendMessage: (question: string) => Promise<void>;
   confirmPendingTool: (messageId: string, blockId: number, approved: boolean) => Promise<void>;
@@ -93,7 +95,7 @@ interface AgentChatState {
 }
 
 const VIEW_FIELDS = [
-  "currentSessionId", "messages", "isLoading", "isCreatingNew", "isStreaming",
+  "currentSessionId", "messages", "composerDraft", "isLoading", "isCreatingNew", "isStreaming",
   "streamTaskId", "streamAbort", "streamingMessageId", "streamOpenBlockId",
   "cancelRequested", "frames"
 ] as const;
@@ -107,7 +109,7 @@ function pickView(state: AgentChatState): AgentConversationState {
 
 function emptyView(currentSessionId: string | null = null): AgentConversationState {
   return {
-    currentSessionId, messages: [], isLoading: false, isCreatingNew: !currentSessionId,
+    currentSessionId, messages: [], composerDraft: "", isLoading: false, isCreatingNew: !currentSessionId,
     isStreaming: false, streamTaskId: null, streamAbort: null, streamingMessageId: null,
     streamOpenBlockId: null, cancelRequested: false, frames: []
   };
@@ -609,6 +611,7 @@ export const useAgentChatStore = create<AgentChatState>((set, get) => {
     conversationStates: {},
     currentSessionId: null,
     messages: [],
+    composerDraft: "",
     isLoading: false,
     sessionsLoaded: false,
     sessionsLoading: false,
@@ -678,12 +681,21 @@ export const useAgentChatStore = create<AgentChatState>((set, get) => {
       // 活跃连接以本地增量为准；切回来不会重拉历史覆盖它。
       // 视图架构下切走不断流：旧会话在后台继续写自己的视图槽位（并发运行位由服务端闸门治理），
       // 旧版「切会话先 cancelGeneration+硬断 fetch」随单流世界退役
-      if (cached?.isStreaming || (!force && wasCurrent && cached && cached.messages.length > 0)) return;
+      if (cached?.isStreaming || (!force && (cached?.isLoading || (wasCurrent && cached?.messages.length)))) {
+        return;
+      }
       const { set: setConversation, get: getConversation } = bindView(() => sessionId);
+      const initialMessages = getConversation().messages;
+      const lastMessageId = initialMessages[initialMessages.length - 1]?.id;
       setConversation({ isLoading: true });
       try {
         const data = await listAgentMessages(sessionId);
-        if (epoch !== accountEpoch || getConversation().isStreaming) return;
+        const current = getConversation();
+        // 读取期间可能已经开始并完成一轮，迟到的历史不能覆盖新结果。
+        const currentLastId = current.messages[current.messages.length - 1]?.id;
+        if (epoch !== accountEpoch || current.isStreaming || currentLastId !== lastMessageId) {
+          return;
+        }
         const mapped: AgentMessage[] = data.map((item) => {
           const isAssistant = item.role === "assistant";
           let blocks: AgentBlockUI[] | undefined;
@@ -820,6 +832,9 @@ export const useAgentChatStore = create<AgentChatState>((set, get) => {
     setDraft: (text) => {
       set({ draft: { text, key: Date.now() } });
     },
+    setComposerDraft: (value, sessionId) => {
+      bindView(() => sessionId ?? get().currentViewKey).set({ composerDraft: value });
+    },
     toggleBlockOpen: (messageId, blockId) => {
       set((state) => ({
         messages: state.messages.map((message) =>
@@ -837,8 +852,10 @@ export const useAgentChatStore = create<AgentChatState>((set, get) => {
     sendMessage: async (question) => {
       const trimmed = question.trim();
       if (!trimmed) return;
-      if (get().isStreaming) return;
-      if (awaitingConfirm(get().messages)) {
+      const { isStreaming, isLoading, messages } = get();
+      // 首次读取等已有历史落定；有缓存的会话可以继续提问。
+      if (isStreaming || (isLoading && messages.length === 0)) return;
+      if (awaitingConfirm(messages)) {
         toast.error("上一步操作还在等你确认，请先确认或取消");
         return;
       }
