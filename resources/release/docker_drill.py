@@ -234,6 +234,13 @@ def main():
             controller.heartbeat()
             controller.save({**state, "current": baseline, "monitor_at": release.time.time(), "alert_test": "11-1",
                              "alerts": {"11-1": {"id": "11-1", "synthetic": True, "confirmed": "11-1"}}})
+            controller.baseline(baseline["source"], "fixture", "drill", "11-1", "11-2", first)
+            controller.record_monitor()
+            controller.tick()
+            check(controller.inventory() == inventory and controller.state()["tx"] is None,
+                  "baseline registration or monitor changed running containers")
+            check(controller.worker_ready() and controller.monitor_ready(controller.state()), "monitor is not ready")
+            print("PASS: baseline registration and monitoring kept container IDs, start times, and images.", flush=True)
             bad_inbox = controller.inbox / "12-1"
             bad_inbox.mkdir(parents=True)
             (bad_inbox / "request.json").write_text('{"source":"invalid-build"}')

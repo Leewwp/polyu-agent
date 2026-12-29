@@ -45,7 +45,7 @@ on:
         type: choice
         required: true
         default: build
-        options: [build, legacy, inspect, install, enroll, monitor, alert-test, alert-ack, release, repair]
+        options: [build, legacy, inspect, install, enroll, monitor, observe, alert-test, alert-ack, release, repair]
       previous:
         description: "Full SHA of the currently verified deployment (enroll, release, repair)"
         type: string
@@ -104,30 +104,16 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ENABLED: ${{ vars.POLYU_GUARDED_RELEASE }}
+          LEGACY_ENABLED: ${{ vars.POLYU_LEGACY_RELEASE }}
           OPERATION: ${{ inputs.operation }}
         run: |
           legacy=false
           if [ "$OPERATION" = legacy ]; then
-            if [ "$ENABLED" = enabled ]; then
-              echo "::error::Legacy deploy is disabled when guarded release is enabled."
+            if [ "$ENABLED" = enabled ] || [ "$LEGACY_ENABLED" != enabled ]; then
+              echo "::error::Legacy deployment is disabled without an explicit opt-in."
               exit 1
             fi
             legacy=true
-          elif [ "$GITHUB_EVENT_NAME" = push ] && [ "$ENABLED" != enabled ]; then
-            previous=$(python3 -B resources/release/history.py "$GITHUB_REPOSITORY")
-            git merge-base --is-ancestor "$previous" "$GITHUB_SHA"
-            if git diff --quiet "$previous" "$GITHUB_SHA" -- \
-                pom.xml lombok.config .mvn mvnw framework infra-ai system rag agent bootstrap mcp-server \
-                frontend \
-                .dockerignore resources/format \
-                deploy ':(exclude)deploy/README.md' \
-                resources/docker/polyu-es-stack-9.4.2.Dockerfile resources/docker/elasticsearch-analysis-ik-9.4.2.zip \
-                resources/database/schema_pg.sql resources/database/init_data_pg.sql; then
-              legacy=false
-            else
-              [ "$?" = 1 ]
-              legacy=true
-            fi
           fi
           echo "legacy=$legacy" >> "$GITHUB_OUTPUT"
           echo "owner=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"

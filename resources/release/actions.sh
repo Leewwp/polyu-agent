@@ -181,6 +181,24 @@ PY
         [[ "$MONITOR_ENABLED" == enabled ]]
         reconcile_incidents true
         connect "$timer && $program worker-check && $program monitor-beat"
+        report=$(connect "$program inspect")
+        jq -e '.all_healthy and .public_matches_origin' <<<"$report" >/dev/null
+        public_probe "$run-monitor" "$(jq -er '.fingerprint' <<<"$report")" "$(jq -r '.news' <<<"$report")" >/dev/null
+        ;;
+    observe)
+        [[ "$MONITOR_ENABLED" == enabled ]]
+        for sample in {0..10}; do
+            report=$(connect "$timer && $program inspect")
+            jq -e '.current and .all_healthy and .public_matches_origin and .alert_tested and
+                   .worker_ready and .monitor_ready and (.alerts_pending == 0) and
+                   (.freeze == null) and (.transaction == null)' <<<"$report" >/dev/null
+            fingerprint=$(jq -er '.fingerprint' <<<"$report")
+            public_probe "$run-observation-$sample" "$fingerprint" "$(jq -r '.news' <<<"$report")" >/dev/null
+            jq -c --argjson sample "$sample" --argjson time "$(date +%s)" '
+                {sample: $sample, time: $time, running, fingerprint, controller, current, configured, legacy_files}
+            ' <<<"$report" | sed 's/^/PolyUGuide monitor sample /'
+            if (( sample < 10 )); then sleep 60; fi
+        done
         ;;
     repair)
         github_main

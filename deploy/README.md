@@ -27,13 +27,13 @@
 deploy/.env.example ──(复制填值, 600 权限)──> polyu-prod.env ──(scp)──> 服务器 /opt/polyu/polyu-prod.env
 ```
 
-CI 需要的 GitHub Actions secrets（Settings → Secrets and variables → Actions，一次性）：
+CI 使用 GitHub Actions 的 production 环境密钥，仅允许 main 分支部署。
 
 | Secret | 值 |
 | --- | --- |
 | `DEPLOY_HOST` | 部署机 IP |
 | `DEPLOY_USER` | SSH 用户 |
-| `DEPLOY_KEY` | 专用 SSH 私钥全文 |
+| `DEPLOY_SSH_KEY` | 专用 SSH 私钥全文 |
 | `DEPLOY_HOST_FINGERPRINT` | 经可信渠道核对的 SSH 主机公钥 SHA256 指纹，用于保护发布 |
 
 服务器不存任何长期 GitHub 凭据：每次部署用一次性 `GITHUB_TOKEN` 登录 GHCR 拉取后即 logout。
@@ -51,7 +51,7 @@ ssh -i <密钥> <用户>@<服务器IP> 'sudo bash -s' < deploy/server-init.sh
 # 2. 准备并上传密钥 env（本地复制 .env.example 填值后）
 scp -i <密钥> polyu-prod.env <用户>@<服务器IP>:/opt/polyu/polyu-prod.env
 
-# 3. 首启在 GitHub → Actions → deploy → Run workflow 选择 operation=legacy。
+# 3. 获得首次部署授权后，设置 POLYU_LEGACY_RELEASE=enabled，再到 GitHub Actions 的 deploy 工作流运行 operation=legacy。
 #    deploy 步骤检测到 polyu-prod.env 已就位后自动：sed 更新镜像 tag → 临时 token 登录 GHCR →
 #    pull → up -d → 退出登录。服务器全程不需要 GitHub 凭据。
 #

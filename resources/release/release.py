@@ -218,12 +218,13 @@ class Controller:
                             "--filter", "label=com.docker.compose.oneoff=False").splitlines()
         found = {}
         if lines:
-            fmt = '{{ index .Config.Labels "com.docker.compose.service" }} {{.Image}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}'
+            fmt = '{{ index .Config.Labels "com.docker.compose.service" }} {{.Image}} {{.Id}} {{.State.StartedAt}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}'
             for line in self.docker("inspect", "--format", fmt, *lines).splitlines():
-                service, image, status, health = line.split()
+                service, image, container, started_at, status, health = line.split()
                 if service in SERVICE_ORDER:
                     fail("duplicate-compose-service", service not in found)
-                    found[service] = {"id": image, "status": status, "health": health}
+                    found[service] = {"id": image, "container": container, "started_at": started_at,
+                                      "status": status, "health": health}
         return found
 
     def ready(self, inventory):
