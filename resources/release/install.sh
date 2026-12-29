@@ -4,9 +4,10 @@ umask 077
 : "${1:?release run ID}"
 [[ "$1" =~ ^[1-9][0-9]{0,18}-[1-9][0-9]{0,5}$ ]]
 (( EUID != 0 ))
+run_id=$1
 
 root=/opt/polyu
-inbox="$root/.release-inbox/$1"
+inbox="$root/.release-inbox/$run_id"
 state="$root/release-state"
 program="$root/.release-controller"
 units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
@@ -94,7 +95,7 @@ fi
 for unit in polyu-release.service polyu-release.timer; do
     if [[ -f "$units/$unit" ]]; then cp -- "$units/$unit" "$scratch/$unit"; fi
 done
-receipt="$state/install-$1"
+receipt="$state/install-$run_id"
 printf 'linger_before=%s\nsystemd=%s\ncompose=%s\n' "$original_linger" "$systemd_version" "$compose_version" > "$receipt"
 /usr/bin/python3 --version >> "$receipt"
 restore() {
@@ -126,7 +127,7 @@ restore() {
         if (( systemd_restored == 0 )); then echo 'Deployment user timer restoration requires inspection.' >&2; fi
     fi
     rm -rf -- "$stage" "$scratch"
-    rm -f -- "$program/.next-$1" "$units/.polyu-release.service-$1" "$units/.polyu-release.timer-$1"
+    rm -f -- "$program/.next-$run_id" "$units/.polyu-release.service-$run_id" "$units/.polyu-release.timer-$run_id"
 }
 trap restore EXIT
 trap 'exit 130' INT
@@ -137,8 +138,8 @@ version=$(/usr/bin/python3 -B "$stage/release.py" version)
 [[ "$version" =~ ^[0-9a-f]{64}$ ]]
 version_dir="$program/$version"
 if [[ ! -d "$version_dir" ]]; then mv -T "$stage" "$version_dir"; fi
-ln -s "$version_dir" "$program/.next-$1"
-cat > "$units/.polyu-release.service-$1" <<EOF
+ln -s "$version_dir" "$program/.next-$run_id"
+cat > "$units/.polyu-release.service-$run_id" <<EOF
 [Unit]
 Description=PolyUGuide guarded release worker
 
@@ -151,7 +152,7 @@ RuntimeMaxSec=12min
 TimeoutStopSec=10s
 NoNewPrivileges=yes
 EOF
-cat > "$units/.polyu-release.timer-$1" <<'EOF'
+cat > "$units/.polyu-release.timer-$run_id" <<'EOF'
 [Unit]
 Description=Resume PolyUGuide guarded releases and recovery
 
@@ -170,7 +171,7 @@ if [[ "$original_linger" = no ]]; then
     [[ $(loginctl show-user "$EUID" --property=Linger --value) = yes ]]
 fi
 units_changed=1
-mv -Tf "$program/.next-$1" "$program/current"
+mv -Tf "$program/.next-$run_id" "$program/current"
 for unit in polyu-release.service polyu-release.timer; do
     mv -f -- "$units/.$unit-$1" "$units/$unit"
 done

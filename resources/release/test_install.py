@@ -1,0 +1,122 @@
+"""Drive user-timer installation through a private host fixture."""
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+RELEASE = Path(__file__).resolve().parent
+TOOLS = '''
+import os
+import sys
+from pathlib import Path
+
+root = Path(os.environ["INSTALL_FIXTURE"])
+tool = Path(sys.argv[0]).name
+args = sys.argv[1:]
+if tool == "systemctl":
+    if args == ["--version"]:
+        print("systemd 252")
+    elif "is-enabled" in args or "is-active" in args:
+        if "--user" not in args or not (root / "timer-active").exists():
+            sys.exit(1)
+    elif "list-unit-files" in args and "--state=enabled,enabled-runtime" in args:
+        if os.environ.get("OTHER_UNIT"):
+            print("unrelated.service enabled enabled")
+    elif "restart" in args:
+        if os.environ.get("RESTART_FAIL"):
+            sys.exit(1)
+        (root / "timer-active").touch()
+    elif "disable" in args:
+        (root / "timer-active").unlink(missing_ok=True)
+    elif not any(command in args for command in ("show", "show-environment", "daemon-reload", "enable", "start")):
+        sys.exit(2)
+elif tool == "loginctl":
+    if "show-user" in args:
+        print((root / "linger").read_text().strip())
+    elif "enable-linger" in args:
+        if os.environ.get("LINGER_DENIED"):
+            sys.exit(1)
+        (root / "linger").write_text("yes")
+    elif "disable-linger" in args:
+        (root / "linger").write_text("no")
+    else:
+        sys.exit(2)
+elif tool == "docker":
+    if args == ["compose", "version", "--short"]:
+        print("2.39.4")
+    elif "--images" in args:
+        print("compat-probe")
+    elif "config" not in args:
+        sys.exit(2)
+elif tool == "mv":
+    paths = [Path(arg) for arg in args if not arg.startswith("-")]
+    os.replace(*paths)
+elif tool != "flock":
+    sys.exit(2)
+'''
+
+
+class InstallTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        tools = self.root / "bin"
+        tools.mkdir()
+        fixture = tools / "tool"
+        fixture.write_text(f"#!{sys.executable}\n" + TOOLS)
+        fixture.chmod(0o700)
+        for command in ("systemctl", "loginctl", "docker", "mv", "flock"):
+            (tools / command).symlink_to(fixture)
+        self.units = self.root / "user" / "systemd" / "user"
+        self.units.mkdir(parents=True)
+        self.unrelated = self.units / "unrelated.service"
+        self.unrelated.write_text("owned outside release")
+        (self.root / "linger").write_text("no")
+        inbox = self.root / ".release-inbox" / "42-1"
+        inbox.mkdir(parents=True)
+        for name in ("release.py", "probe.py", "install.sh"):
+            shutil.copy2(RELEASE / name, inbox / name)
+        self.script = self.root / "install.sh"
+        self.script.write_text((RELEASE / "install.sh").read_text().replace("root=/opt/polyu", f'root="{self.root}"')
+                               .replace("/usr/bin/loginctl", "loginctl").replace("/usr/bin/python3", sys.executable))
+        self.env = {**os.environ, "PATH": f'{tools}:{os.environ["PATH"]}', "INSTALL_FIXTURE": str(self.root),
+                    "XDG_CONFIG_HOME": str(self.root / "user")}
+
+    def install(self, **settings):
+        result = subprocess.run(["bash", str(self.script), "42-1"], cwd=self.root, env={**self.env, **settings},
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(self.unrelated.read_text(), "owned outside release")
+        return result
+
+    def test_enable_only_current_user_and_install_dedicated_timer(self):
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / "linger").read_text(), "yes")
+        self.assertTrue((self.units / "polyu-release.timer").exists())
+        record = (self.root / "release-state" / "install-42-1").read_text()
+        self.assertIn("linger_before=no", record)
+        self.assertIn("installed=yes", record)
+
+    def test_active_unrelated_unit_prevents_linger_changes(self):
+        result = self.install(OTHER_UNIT="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.root / "linger").read_text(), "no")
+        self.assertFalse((self.units / "polyu-release.timer").exists())
+
+    def test_denied_linger_does_not_leave_timer(self):
+        result = self.install(LINGER_DENIED="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.root / "linger").read_text(), "no")
+        self.assertFalse((self.units / "polyu-release.timer").exists())
+
+    def test_failed_timer_start_restores_user_linger(self):
+        result = self.install(RESTART_FAIL="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.root / "linger").read_text(), "no")
+        self.assertFalse((self.units / "polyu-release.timer").exists())
+        self.assertIn("failure_restored=1", (self.root / "release-state" / "install-42-1").read_text())
