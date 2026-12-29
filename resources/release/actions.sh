@@ -192,7 +192,8 @@ case "$OPERATION" in
         ;;
     alert-ack)
         [[ -z "$ALERT_RUN" || "$ALERT_RUN" =~ ^[1-9][0-9]{0,18}-[1-9][0-9]{0,5}$ ]]
-        reconcile_incidents true "$ALERT_RUN"
+        reconcile_incidents false "$ALERT_RUN"
+        if [[ -n "$ALERT_RUN" ]]; then connect "$program alert-confirmed $ALERT_RUN"; fi
         ;;
     monitor)
         [[ "$MONITOR_ENABLED" == enabled ]]

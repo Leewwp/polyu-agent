@@ -35,7 +35,9 @@ printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$owner" --password-stdin
 # 只拉本 CI 构建的应用镜像：基础设施镜像（pg/redis/minio/rocketmq）常驻服务器
 # 归运维面管理，不随部署强拉——裸 compose pull 曾因 minio/minio 自 Docker Hub 整仓
 # 下架（404）堵死整条部署链（2026-09-16 run 35006241041 实录，D18）
-docker compose --env-file polyu-prod.env -f polyu-prod.compose.yaml pull polyu-app polyu-nginx polyu-es polyu-mcp
+DOCKER_CONFIG="$docker_auth" docker compose --env-file polyu-prod.env -f polyu-prod.compose.yaml pull polyu-app polyu-nginx polyu-es polyu-mcp
+rm -rf -- "$docker_auth"
+trap - EXIT
 # 部署序（#164）：先起 mcp-server 并等 healthcheck 通过，再滚动其余服务——
 # app 的 MCP 客户端是启动期一次性连接（@PostConstruct 无自动重连），server 未就位时
 # 滚 app 会留下「服务正常但缺工具」的状态直到下次重启。编排层不用 depends_on

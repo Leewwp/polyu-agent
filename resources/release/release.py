@@ -942,6 +942,7 @@ def main():
         alert.add_argument("ident")
         alert.add_argument("claimant")
     commands.add_parser("alert-check")
+    commands.add_parser("alert-confirmed").add_argument("ident")
     commands.add_parser("monitor-beat")
     commands.add_parser("worker-check")
     repair = commands.add_parser("repair")
@@ -994,6 +995,10 @@ def main():
             return
         if args.command == "ack":
             controller.acknowledge(args.ident, args.fingerprint, args.result)
+            return
+        if args.command == "alert-confirmed":
+            fail("invalid-alert-query", valid(args.ident, RUN))
+            fail("alert-not-confirmed", state["alerts"].get(args.ident, {}).get("confirmed"))
             return
         if args.command == "alert-check":
             print(json.dumps(controller.pending_alerts()))
