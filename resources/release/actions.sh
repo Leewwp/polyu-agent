@@ -150,7 +150,9 @@ case "$OPERATION" in
         snapshot=null
         if [[ -n "$PREVIOUS" ]]; then
             [[ "$PREVIOUS" =~ ^[0-9a-f]{40}$ ]]
-            snapshot=$(connect "$program commission-check $GITHUB_SHA $PREVIOUS")
+            version=$(python3 -B resources/release/release.py version)
+            [[ "$version" =~ ^[0-9a-f]{64}$ ]]
+            snapshot=$(connect "$program commission-check $GITHUB_SHA $PREVIOUS $version")
         fi
         report=$(checkout_controller inspect)
         jq -c --argjson snapshot "$snapshot" '{snapshot: $snapshot, current: (if .current then .current | {source, build} else null end), all_healthy,
@@ -203,8 +205,10 @@ case "$OPERATION" in
         ;;
     observe)
         [[ "$MONITOR_ENABLED" == enabled && "$PREVIOUS" =~ ^[0-9a-f]{40}$ ]]
+        version=$(python3 -B resources/release/release.py version)
+        [[ "$version" =~ ^[0-9a-f]{64}$ ]]
         for sample in {0..10}; do
-            receipt=$(connect "$program commission-check $GITHUB_SHA $PREVIOUS")
+            receipt=$(connect "$program commission-check $GITHUB_SHA $PREVIOUS $version")
             report=$(connect "$timer && $program inspect")
             jq -e '.current and .all_healthy and .public_matches_origin and .alert_tested and
                    .worker_ready and .monitor_ready and (.alerts_pending == 0) and

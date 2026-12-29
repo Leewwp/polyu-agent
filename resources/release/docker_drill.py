@@ -251,11 +251,15 @@ def main():
             check(controller.inventory() == inventory and controller.state()["tx"] is None,
                   "baseline registration or monitor changed running containers")
             check(controller.worker_ready() and controller.monitor_ready(controller.state()), "monitor is not ready")
-            receipt = controller.commission_verify(governance, "a" * 40, capture=False)
+            prior_runtime = release.read(controller.directory / ("commission-" + governance + ".json"))["runtime"]
+            check_runtime = controller.commissioning_snapshot()
+            check(check_runtime == prior_runtime, "host snapshot drift fields: " + ",".join(
+                name for name in check_runtime if check_runtime[name] != prior_runtime[name]))
+            receipt = controller.commission_verify(governance, "a" * 40, capture=False, expected_controller=controller.version)
             check(receipt == {"source": "a" * 40, "runtime_unchanged": True, "services": 9}, "safe receipt was not returned")
             (root / release.FILES[1]).write_bytes(b"-- changed privately\n")
             try:
-                controller.commission_verify(governance, "a" * 40, capture=False)
+                controller.commission_verify(governance, "a" * 40, capture=False, expected_controller=controller.version)
             except release.ReleaseError as exc:
                 check(str(exc) == "commissioning-runtime-drift", "unexpected drift rejection")
             else:

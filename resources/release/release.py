@@ -233,17 +233,23 @@ class Controller:
         live = self.inventory()
         fail("commissioning-runtime-unhealthy", self.ready(live))
         container_ids = [live[service]["container"] for service in SERVICE_ORDER]
-        template = "{{json .Config}} {{json .HostConfig}} {{json .Mounts}} {{json .NetworkSettings.Networks}}"
-        runtime = self.docker("inspect", "--format", template, *container_ids).splitlines()
-        fail("commissioning-runtime-config-unavailable", len(runtime) == len(container_ids))
+        runtime = {}
+        for line in self.docker("inspect", "--format", "{{json .}}", *container_ids).splitlines():
+            item = json.loads(line)
+            fail("duplicate-commissioning-container", item["Id"] not in runtime)
+            mounts = sorted(item["Mounts"] or [], key=lambda mount: mount["Destination"])
+            runtime[item["Id"]] = {"config": item["Config"], "host_config": item["HostConfig"], "mounts": mounts,
+                                   "networks": item["NetworkSettings"]["Networks"]}
+        fail("commissioning-runtime-config-unavailable", set(runtime) == set(container_ids))
         site = self.verify_site(self.news(config), "commissioning")
         fail("commissioning-origin-public-mismatch", site == self.verify_site(self.news(config), "commissioning", public=True))
         return {"inventory": live, "runtime_config": hashlib.sha256(encode(runtime)).hexdigest(), "site": site,
                 "compose": hashlib.sha256(encode(config)).hexdigest(), "env": digest(self.env_file),
                 "files": {name: digest(self.root / name) for name in FILES}}
 
-    def commission_verify(self, governance, source, capture):
+    def commission_verify(self, governance, source, capture, expected_controller=None):
         fail("invalid-commissioning-anchor", valid(governance, SHA) and valid(source, SHA))
+        fail("commissioning-controller-mismatch", capture or expected_controller == self.version)
         self.directory.mkdir(mode=0o700, exist_ok=True)
         fail("untrusted-commissioning-directory", not self.directory.is_symlink()
              and self.directory.stat().st_uid == os.geteuid() and not self.directory.stat().st_mode & 0o077)
@@ -906,6 +912,8 @@ def main():
         commission = commands.add_parser(action)
         commission.add_argument("governance")
         commission.add_argument("source")
+        if action == "commission-check":
+            commission.add_argument("expected_controller")
     enroll = commands.add_parser("enroll")
     enroll.add_argument("source")
     enroll.add_argument("owner")
@@ -947,7 +955,8 @@ def main():
             return
         if args.command in ("commission-start", "commission-check"):
             print(json.dumps(controller.commission_verify(args.governance, args.source,
-                                                       capture=args.command == "commission-start")))
+                                                       capture=args.command == "commission-start",
+                                                       expected_controller=getattr(args, "expected_controller", None))))
             return
         state = controller.state()
         if args.command == "inspect":
