@@ -116,7 +116,8 @@ jobs:
             legacy=true
           fi
           echo "legacy=$legacy" >> "$GITHUB_OUTPUT"
-          echo "owner=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
+          owner=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+          echo "owner=$owner" >> "$GITHUB_OUTPUT"
           echo "tag=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
           echo "short=${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
 
