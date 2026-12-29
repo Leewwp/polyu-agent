@@ -107,7 +107,7 @@ verify_user_units() {
         [[ ! -L "$units/$unit" ]] || return 1
         while IFS= read -r path; do
             [[ "$path" = /* ]] || return 1
-            for suffix in .wants .requires .d; do
+            for suffix in .wants .requires .upholds .d; do
                 [[ ! -e "$path/$unit$suffix" && ! -L "$path/$unit$suffix" ]] || return 1
             done
         done <<<"$paths"

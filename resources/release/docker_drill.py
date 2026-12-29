@@ -76,7 +76,11 @@ class Drill(release.Controller):
         self.interrupt_bundle = None
 
     def docker(self, *args, **kwargs):
-        if args[0] == "login" or (args[0] == "pull" and args[1] in self.fixture_registry):
+        if args[0] == "login":
+            auth = Path(kwargs["env"]["DOCKER_CONFIG"]) / "config.json"
+            check(release.read(auth) == {"auths": {"ghcr.io": {}}}, "registry helper bypassed isolated configuration")
+            return ""
+        if args[0] == "pull" and args[1] in self.fixture_registry:
             return ""
         if args[0] == "pull":
             raise RuntimeError("the drill may only use fixture images")

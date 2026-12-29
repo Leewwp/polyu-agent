@@ -151,13 +151,16 @@ class InstallTest(unittest.TestCase):
         self.assertEqual((self.root / "linger").read_text(), "no")
 
     def test_external_release_unit_dependency_is_left_untouched(self):
-        dependency = self.root / "vendor" / "systemd" / "user" / "polyu-release.timer.wants"
-        dependency.mkdir(parents=True)
-        result = self.install()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("user-unit-conflict", result.stderr)
-        self.assertTrue(dependency.exists())
-        self.assertEqual((self.root / "linger").read_text(), "no")
+        for relation in ("wants", "requires", "upholds"):
+            with self.subTest(relation=relation):
+                dependency = self.root / "vendor" / "systemd" / "user" / f"polyu-release.timer.{relation}"
+                dependency.mkdir(parents=True)
+                result = self.install()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("user-unit-conflict", result.stderr)
+                self.assertTrue(dependency.exists())
+                self.assertEqual((self.root / "linger").read_text(), "no")
+                dependency.rmdir()
 
     def test_unknown_older_systemd_stops_at_version_gate(self):
         result = self.install(SYSTEMD_VERSION="239")

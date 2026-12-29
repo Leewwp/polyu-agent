@@ -27,6 +27,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 staged=$(mktemp -d .legacy-stage.XXXXXXXX)
+printf '%s\n' '{"auths":{"ghcr.io":{}}}' > "$docker_auth/config.json"
 printf '%s\n' "$GHCR_TOKEN" | DOCKER_CONFIG="$docker_auth" docker login ghcr.io -u "$owner" --password-stdin >/dev/null
 unset GHCR_TOKEN
 

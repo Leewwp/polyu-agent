@@ -55,12 +55,16 @@ jobs:
         run: |
           set -euo pipefail
           GHCR_USER="${GHCR_USER,,}"   # ghcr 仓库名强制小写（deploy.yml meta 同款判例）
-          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
           umask 077
           transport=$(mktemp -d)
           trap 'rm -rf -- "$transport"' EXIT
           source resources/release/ssh_transport.sh
           pin_production_host "$transport" || { echo 'The trusted production SSH host settings are invalid.' >&2; exit 1; }
+          export DOCKER_CONFIG="$transport/docker"
+          mkdir "$DOCKER_CONFIG"
+          printf '%s\n' '{"auths":{"ghcr.io":{}}}' > "$DOCKER_CONFIG/config.json"
+          printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+          unset GHCR_TOKEN
           for img in ${IMAGES//,/ }; do
             REF="ghcr.io/$GHCR_USER/polyu-agent-$img:$TAG"
             echo "=== relay $REF ==="

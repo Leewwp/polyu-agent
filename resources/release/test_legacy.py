@@ -31,6 +31,7 @@ with (root / "calls.jsonl").open("a") as log:
     log.write(json.dumps({"args": args, "config": str(config)}) + "\\n")
 if args[0] == "login":
     assert config != root / "default-docker" and stat.S_IMODE(config.stat().st_mode) == 0o700
+    assert json.loads((config / "config.json").read_text()) == {"auths": {"ghcr.io": {}}}
     assert sys.stdin.read().strip() == "test-registry-token"
     (config / "config.json").write_text("fixture authentication")
     sys.exit(int(os.environ.get("LOGIN_FAIL", "0")))

@@ -511,6 +511,7 @@ class Controller:
 
         images = {"polyu-es": current["images"]["polyu-es"]}
         with tempfile.TemporaryDirectory(dir=self.directory, prefix=".docker-") as auth:
+            write_bytes(Path(auth) / "config.json", encode({"auths": {"ghcr.io": {}}}))
             env = {"DOCKER_CONFIG": auth}
             self.docker("login", "ghcr.io", "--username", registry_user, "--password-stdin",
                         env=env, data=token.encode())
