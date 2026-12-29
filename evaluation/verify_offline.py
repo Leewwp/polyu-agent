@@ -15,6 +15,27 @@ class VerificationError(RuntimeError):
     pass
 
 
+def run_pytest() -> int:
+    import pytest
+
+    class RequirePassingTest:
+        passed = False
+
+        def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+            if report.when == "call" and report.passed and not hasattr(report, "wasxfail"):
+                self.passed = True
+
+    results = RequirePassingTest()
+    status = pytest.main(
+        ["evaluation/profile_assertion/", "evaluation/gate_votes/", "-q"],
+        plugins=[results],
+    )
+    if status == pytest.ExitCode.OK and not results.passed:
+        print("[offline] pytest: 没有通过的测试", file=sys.stderr)
+        return pytest.ExitCode.TESTS_FAILED
+    return status
+
+
 def run(label: str, args: list[str]) -> None:
     print(f"[offline] {label}", flush=True)
     try:
@@ -46,21 +67,18 @@ def run(label: str, args: list[str]) -> None:
         checks, failed = map(int, expected[0][1:])
         if checks == 0 or failed != 0:
             raise VerificationError(f"{label}: checks={checks}, failed={failed}")
-    if label == "pytest":
-        if re.search(r"\bno tests ran\b", result.stdout, re.IGNORECASE):
-            raise VerificationError("pytest: 没有运行测试")
-        counts = re.findall(
-            r"\b(\d+)\s+(?:passed|failed|errors?|skipped|xfailed|xpassed)\b",
-            result.stdout,
-            re.IGNORECASE,
-        )
-        if not counts or sum(map(int, counts)) == 0:
-            raise VerificationError("pytest: 缺少非零测试汇总")
 
 
 def main() -> int:
+    # Preserve the import paths of `python -m pytest`. Load only the pytest runner
+    # from this file, without invoking the wrapper again in the child process.
+    pytest_runner = (
+        "import os, runpy, sys\n"
+        "if sys.path and sys.path[0] == '': sys.path[0] = os.getcwd()\n"
+        "raise SystemExit(runpy.run_path(sys.argv.pop(1))['run_pytest']())"
+    )
     commands = [
-        ("pytest", [sys.executable, "-m", "pytest", "evaluation/profile_assertion/", "evaluation/gate_votes/", "-q"]),
+        ("pytest", [sys.executable, "-B", "-c", pytest_runner, __file__]),
         ("selftest: calibrate_judge_input", [sys.executable, "-I", "-B", "evaluation/calibrate_judge_input.py", "selftest"]),
         ("selftest: eval_probe_admin", [sys.executable, "-I", "-B", "evaluation/eval_probe_admin.py", "selftest"]),
     ]
