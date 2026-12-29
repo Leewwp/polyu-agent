@@ -27,13 +27,15 @@
 deploy/.env.example ──(复制填值, 600 权限)──> polyu-prod.env ──(scp)──> 服务器 /opt/polyu/polyu-prod.env
 ```
 
-CI 需要的 GitHub Actions secrets（Settings → Secrets and variables → Actions，一次性）：
+CI 使用 GitHub Actions 的 production 环境密钥，仅允许 main 分支部署。
 
 | Secret | 值 |
 | --- | --- |
 | `DEPLOY_HOST` | 部署机 IP |
 | `DEPLOY_USER` | SSH 用户 |
-| `DEPLOY_KEY` | 专用 SSH 私钥全文 |
+| `DEPLOY_SSH_KEY` | 专用 SSH 私钥全文 |
+| `DEPLOY_HOST_FINGERPRINT` | 经可信渠道核对的 SSH 主机公钥 SHA256 指纹 |
+| `DEPLOY_HOST_PUBLIC_KEYS` | 与固定指纹匹配的可信主机公钥列表 |
 
 服务器不存任何长期 GitHub 凭据：每次部署用一次性 `GITHUB_TOKEN` 登录 GHCR 拉取后即 logout。
 
@@ -43,14 +45,14 @@ CI 需要的 GitHub Actions secrets（Settings → Secrets and variables → Act
 cd <仓库根>
 
 # 0. 前置：GitHub Actions secrets 已配（见上表）；
-#    代码已 push main 且 deploy workflow 至少成功跑完三个 build 任务（镜像已在 GHCR）
+#    代码已 push main 且 deploy workflow 已成功构建四个镜像
 # 1. 宿主初始化（幂等；vm.max_map_count + /opt/polyu 目录 + broker 存储属主）
 ssh -i <密钥> <用户>@<服务器IP> 'sudo bash -s' < deploy/server-init.sh
 
 # 2. 准备并上传密钥 env（本地复制 .env.example 填值后）
 scp -i <密钥> polyu-prod.env <用户>@<服务器IP>:/opt/polyu/polyu-prod.env
 
-# 3. 首启 = 重跑 CI（GitHub → Actions → deploy → Run workflow）。
+# 3. 获得首次部署授权后，设置 POLYU_LEGACY_RELEASE=enabled，再到 GitHub Actions 的 deploy 工作流运行 operation=legacy。
 #    deploy 步骤检测到 polyu-prod.env 已就位后自动：sed 更新镜像 tag → 临时 token 登录 GHCR →
 #    pull → up -d → 退出登录。服务器全程不需要 GitHub 凭据。
 #
@@ -72,9 +74,7 @@ admin 初始口令：`polyu-prod.env` 的 `RAGENT_BOOTSTRAP_ADMIN_PASSWORD`；�
 
 ## 日常部署
 
-push main（代码/部署物路径变更）→ `deploy.yml` 自动：构建四镜像推 GHCR（backend / frontend / es-ik / mcp；tag=commit 短 SHA + latest）
-→ scp compose 与建表 SQL → 服务器 sed 更新镜像 tag → pull → **先起 polyu-mcp 并等 healthcheck 通过再滚动其余**
-（app 的 MCP 客户端启动期一次性连接、无自动重连，服务端必须先就位；等不到 healthy 部署即失败，不留「app 正常但缺工具」的静默状态）。
+main 上的发布输入变化构建四镜像并记录 GHCR 摘要。保护发布启用后，由受信发布方在核对全部待上线变更和前序生产版本后，使用已通过检查的构建 run 发起发布。main 推送只准备镜像。旧版入口仅允许在专门授权下手动执行。发布状态、首次登记、健康探针、恢复与值守见[发布保护手册](../resources/release/README.md)。
 
 ## 数据库升级（新环境首启外）
 
