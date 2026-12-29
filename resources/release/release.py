@@ -425,6 +425,27 @@ class Controller:
             raise ReleaseError(("public:" if public else "origin:") + (str(exc) if isinstance(exc, ProbeError)
                                                                       else "probe-unavailable")) from exc
 
+    def baseline_identity(self, source, owner, expected, config, live):
+        fail("baseline-expected-digests-required", isinstance(expected, dict) and expected.keys() == IMAGES.keys())
+        images = {}
+        checks = {}
+        for service, name in IMAGES.items():
+            repo = f"ghcr.io/{owner}/polyu-agent-{name}"
+            identity = expected[service]
+            fail(f"invalid-baseline-expected-digest:{service}", isinstance(identity, dict)
+                 and identity.keys() == {"ref", "manifest", "config"} and
+                 valid(identity["ref"], re.escape(repo) + "@sha256:" + DIGEST) and
+                 all(valid(identity[key], "sha256:" + DIGEST) for key in ("manifest", "config")))
+            configured = config["services"][service]["image"]
+            configured_valid = configured in (f"{repo}:{source[:12]}", f"{repo}:{source}", identity["ref"],
+                                                f'{repo}@{identity["manifest"]}', identity["config"])
+            local = self.image(configured) if configured_valid else {}
+            checks[service] = {"configured_reference": configured_valid,
+                               "configured_config": local.get("id") == identity["config"],
+                               "running_config": live.get(service, {}).get("id") == identity["config"]}
+            images[service] = {"id": identity["config"], "ref": identity["ref"]}
+        return images, checks
+
     def baseline(self, source, owner, compatibility, workflow, ident, external, expected_digests=None):
         fail("invalid-baseline", valid(source, SHA) and valid(owner, r"[a-z0-9][a-z0-9-]*")
              and valid(compatibility, TOKEN) and valid(workflow, RUN) and valid(ident, RUN) and valid(external, DIGEST))
@@ -433,9 +454,6 @@ class Controller:
         current = state["current"]
         if current is None or expected_digests is not None:
             fail("baseline-expected-digests-required", isinstance(expected_digests, dict) and expected_digests.keys() == IMAGES.keys())
-            for svc, name in IMAGES.items():
-                repo = f"ghcr.io/{owner}/polyu-agent-{name}"
-                fail(f"invalid-baseline-expected-digest:{svc}", valid(expected_digests[svc], re.escape(repo) + "@sha256:" + DIGEST))
         observer = self.scheduler() == "observer" and self.monitor_ready(state)
         fail("release-worker-not-ready", observer or self.watchdog_ready())
         config_pin = self.env_pin()
@@ -445,23 +463,19 @@ class Controller:
         if current:
             fail("revalidation-requires-current-baseline", source == current["source"] and workflow == current["build"]
                  and compatibility == current["compatibility"])
-            fail("revalidation-digests-mismatch", expected_digests is None or all(
-                 current["images"][svc]["ref"] == expected_digests[svc] for svc in IMAGES))
+            if expected_digests is not None:
+                expected, checks = self.baseline_identity(source, owner, expected_digests, cfg, live)
+                fail("revalidation-digests-mismatch", expected == current["images"] and
+                     all(all(row.values()) for row in checks.values()))
             self.bundle_files(current)
             self.verify_operations_file(current)
             self.owned(live, current, exact=True)
             self.validate_local_images(current)
         else:
-            images = {}
-            for svc, name in IMAGES.items():
-                repo = f"ghcr.io/{owner}/polyu-agent-{name}"
-                expected = expected_digests[svc]
-                configured = cfg["services"][svc]["image"]
-                fail(f"baseline-tag-mismatch:{svc}", configured in (f"{repo}:{source[:12]}", f"{repo}:{source}", expected))
-                local = self.image(configured)
-                fail(f"baseline-image-mismatch:{svc}", local["id"] == live[svc]["id"] and expected in local["digests"]
-                     and local["revision"] in (None, source))
-                images[svc] = {"id": local["id"], "ref": expected}
+            images, checks = self.baseline_identity(source, owner, expected_digests, cfg, live)
+            print("PolyUGuide image identity " + json.dumps(checks, separators=(",", ":")), flush=True)
+            for service, verified in checks.items():
+                fail(f"baseline-image-mismatch:{service}", all(verified.values()))
         self.verify_runtime_config(self.root)
         news = self.news(cfg)
         fingerprint = self.verify_site(news, ident)

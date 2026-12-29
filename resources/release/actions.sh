@@ -202,7 +202,15 @@ case "$OPERATION" in
         if jq -e '.current == null' <<<"$before" >/dev/null; then
             validate_build "$PREVIOUS"
             deployed_legacy
-            expected=$(python3 -B resources/release/history.py "$GITHUB_REPOSITORY" --run "$BUILD_RUN" --attempt "$build_attempt" --sha "$PREVIOUS")
+            auth="$local_tmp/history-docker"
+            mkdir "$auth"
+            printf '%s\n' '{"auths":{"ghcr.io":{}}}' > "$auth/config.json"
+            printf '%s\n' "$GH_TOKEN" | DOCKER_CONFIG="$auth" docker login ghcr.io -u "$owner" --password-stdin >/dev/null 2>&1
+            if ! expected=$(DOCKER_CONFIG="$auth" python3 -B resources/release/history.py "$GITHUB_REPOSITORY" \
+                    --run "$BUILD_RUN" --attempt "$build_attempt" --sha "$PREVIOUS" --image-identity --verify-registry 2>/dev/null); then
+                echo '::error::Historical OCI image evidence could not be independently verified.'
+                exit 1
+            fi
             pins="--expected-digests-json '$expected'"
             workflow="$BUILD_RUN-$build_attempt"
         else
@@ -214,7 +222,11 @@ case "$OPERATION" in
             echo '::error::The Actions public probe did not confirm the host origin. Review the host and Actions probe results above.'
             exit 1
         fi
-        connect "$program enroll $PREVIOUS $owner $COMPATIBILITY $workflow $run $fingerprint $pins" >/dev/null
+        enrolled=0
+        connect "$program enroll $PREVIOUS $owner $COMPATIBILITY $workflow $run $fingerprint $pins" \
+            > "$local_tmp/enrollment.log" 2>&1 || enrolled=$?
+        sed -n -E '/^PolyUGuide image identity \{/p; /^release: [a-z0-9:-]+$/p' "$local_tmp/enrollment.log"
+        (( enrolled == 0 ))
         ;;
     alert-test)
         github_main

@@ -361,33 +361,42 @@ class ReleaseTest(unittest.TestCase):
         state = c.state()
         state["current"] = None
         c.save(state)
-        expected = {svc: f"ghcr.io/fixture/polyu-agent-{name}@sha256:{'d' * 64}" for svc, name in release.IMAGES.items()}
+        expected_id = "sha256:" + "a" * 64
+        expected = {svc: {"ref": f"ghcr.io/fixture/polyu-agent-{name}@sha256:{'d' * 64}",
+                          "manifest": "sha256:" + "c" * 64, "config": expected_id}
+                    for svc, name in release.IMAGES.items()}
         args = (BASE, "fixture", "drill", "42-1", RUN, FRONTEND)
         with self.assertRaisesRegex(ReleaseError, "baseline-expected-digests-required"):
             c.baseline(*args)
         with self.assertRaisesRegex(ReleaseError, "baseline-expected-digests-required"):
             c.baseline(*args, {**expected, "extra": expected["polyu-es"]})
-        with self.assertRaisesRegex(ReleaseError, "invalid-baseline-expected-digest:polyu-es"):
-            c.baseline(*args, {**expected, "polyu-es": expected["polyu-app"]})
         c.bundle_directory.mkdir()
         for file in release.FILES:
             (c.root / file).write_text("fixture")
-        c.live = {svc: "sha256:" + "a" * 64 for svc in release.SERVICE_ORDER}
-        cfg = {"services": {svc: {"image": ref.split("@", 1)[0] + ":" + BASE[:12]} for svc, ref in expected.items()}}
+        c.live = {svc: expected_id for svc in release.SERVICE_ORDER}
+        cfg = {"services": {svc: {"image": identity["ref"].split("@", 1)[0] + ":" + BASE[:12]}
+                            for svc, identity in expected.items()}}
 
         def image(configured):
             repo = configured.rsplit(":", 1)[0]
-            return {"id": "sha256:" + "a" * 64, "revision": BASE,
-                    "digests": [f"{repo}@sha256:{'0' * 64}", f"{repo}@sha256:{'d' * 64}"]}
+            return {"id": expected_id, "revision": "upstream OCI revision",
+                    "digests": [f"{repo}@sha256:{'c' * 64}"]}
 
-        with patch.object(c, "env_pin", return_value=FRONTEND), patch.object(c, "config", return_value=cfg), patch.object(c, "image", side_effect=image):
-            wrong = {**expected, "polyu-es": expected["polyu-es"][:-64] + "9" * 64}
+        with patch.object(c, "env_pin", return_value=FRONTEND), patch.object(c, "config", return_value=cfg), patch.object(c, "image", image):
+            with self.assertRaisesRegex(ReleaseError, "invalid-baseline-expected-digest:polyu-es"):
+                c.baseline(*args, {**expected, "polyu-es": expected["polyu-app"]})
+            wrong = {**expected, "polyu-es": {**expected["polyu-es"], "config": "sha256:" + "9" * 64}}
             with self.assertRaisesRegex(ReleaseError, "baseline-image-mismatch:polyu-es"):
                 c.baseline(*args, wrong)
             self.assertIsNone(c.state()["current"])
             self.assertEqual([], list(c.bundle_directory.iterdir()))
+            c.live["polyu-es"] = "sha256:" + "e" * 64
+            with self.assertRaisesRegex(ReleaseError, "baseline-image-mismatch:polyu-es"):
+                c.baseline(*args, expected)
+            c.live["polyu-es"] = expected_id
             current = c.baseline(*args, expected)
-        self.assertEqual(expected, {svc: entry["ref"] for svc, entry in current["images"].items()})
+        self.assertEqual({svc: entry["ref"] for svc, entry in expected.items()},
+                         {svc: entry["ref"] for svc, entry in current["images"].items()})
 
     def test_timer_gap_resets_the_observation_even_with_a_recent_actions_probe(self):
         c = self.controller
