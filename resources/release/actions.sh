@@ -204,6 +204,15 @@ case "$OPERATION" in
             deployed_legacy
             auth="$local_tmp/history-docker"
             mkdir "$auth"
+            setup_config=${DOCKER_CONFIG:-$HOME/.docker}
+            if [[ -x "$setup_config/cli-plugins/docker-buildx" ]]; then
+                mkdir "$auth/cli-plugins"
+                ln -s "$(cd "$setup_config/cli-plugins" && pwd -P)/docker-buildx" "$auth/cli-plugins/docker-buildx"
+            fi
+            if ! DOCKER_CONFIG="$auth" docker buildx version >/dev/null 2>&1; then
+                echo '::error::Buildx is unavailable with the isolated registry credentials.'
+                exit 1
+            fi
             printf '%s\n' '{"auths":{"ghcr.io":{}}}' > "$auth/config.json"
             printf '%s\n' "$GH_TOKEN" | DOCKER_CONFIG="$auth" docker login ghcr.io -u "$owner" --password-stdin >/dev/null 2>&1
             if ! expected=$(DOCKER_CONFIG="$auth" python3 -B resources/release/history.py "$GITHUB_REPOSITORY" \

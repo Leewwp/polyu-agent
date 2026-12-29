@@ -265,9 +265,10 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Verify OCI metadata tooling
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         if: inputs.operation == 'enroll'
-        run: docker buildx imagetools inspect --help >/dev/null
+        with:
+          driver: docker
       - name: Run release command
         id: guard
         env:
