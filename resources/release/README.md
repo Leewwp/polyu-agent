@@ -10,7 +10,7 @@ main 推送只准备镜像。监控启用时沿用已核验的生产镜像。旧
 2. 在安装前运行 `operation=snapshot`，由宿主私下保存九个容器及配置基线。`operation=scheduler-check` 只报告现有 cron、atd、用户管理器和正式 timer 是否可用。
 3. 执行 `operation=install-observer`，安装版本化观察器。它不启动任何宿主服务、不改变 linger 或现有计划任务。保持产品发布与旧滚动的开关关闭。设置 `POLYU_GUARDED_MONITOR=enabled`，独立 `production-monitor` 工作流每 15 分钟重新核对生产运行配置、原站及独立公网。
 4. 先用 `operation=image-evidence` 传入 `previous` 和 `build_run`，只读核对四个镜像的历史 OCI 索引、Linux amd64 manifest 与 config。传统存储用 config 摘要确认配置和运行镜像。containerd 存储核对本地目标描述符与运行容器实际使用的平台 manifest。公开日志仅记录摘要匹配的类别和布尔结果。取证通过后，用相同版本和构建号及已审批的 `compatibility` 执行 `operation=enroll`，重新核对并登记现役版本。
-5. `operation=alert-test` 生成合成事件。由定时巡检发出事件回执，经批准的私有接收端记录后通过 `operation=alert-ack` 对账。连续两次未通过的巡检会在宿主持久冻结。GitHub 定时巡检不可用时，站点探测及告警可能延迟。观察模式不允许启动新的应用滚动事务。
+5. `operation=alert-test` 生成合成事件。由定时巡检发出事件回执，经批准的私有接收端记录后通过 `operation=alert-ack` 对账。若切换工作流前暂领的事件尚未确认，十分钟租约到期后，新巡检会用同一事件 ID 重发。连续两次未通过的巡检会在宿主持久冻结。GitHub 定时巡检不可用时，站点探测及告警可能延迟。观察模式不允许启动新的应用滚动事务。
 6. `operation=observe` 在独立 Actions 作业连续采样至少十分钟。宿主逐次比对同一九容器基线并核对原站，独立作业同时确认公网。公开证据只返回十一组通过状态。
 
 ## 独立恢复守护

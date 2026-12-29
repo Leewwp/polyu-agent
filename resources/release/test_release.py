@@ -438,7 +438,7 @@ class ReleaseTest(unittest.TestCase):
             controller.image_evidence(BASE, "fixture", {})
             match.assert_called_once()
             self.assertIsNone(controller.state()["current"])
-            controller.save({**controller.state(), "freeze": {"id": RUN}})
+            controller.save({**controller.state(), "freeze": {"id": RUN, "source": BASE, "reason": "fixture"}})
             with self.assertRaisesRegex(ReleaseError, "commissioning-production-frozen-or-active"):
                 controller.image_evidence(BASE, "fixture", {})
 
