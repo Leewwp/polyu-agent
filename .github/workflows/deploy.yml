@@ -34,7 +34,7 @@ on:
       - "resources/release/**"
       - "deploy/polyu-prod.compose.yaml"
   schedule:
-    - cron: '7,22,37,52 * * * *'
+    - cron: '8,23,38,53 * * * *'
   workflow_dispatch:
     inputs:
       alert_run:
@@ -265,6 +265,10 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        if: inputs.operation == 'enroll'
+        with:
+          driver: docker
       - name: Run release command
         id: guard
         env:

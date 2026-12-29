@@ -249,7 +249,9 @@ def main():
             controller.heartbeat()
             controller.observer_sample("11-3", "healthy")
             controller.fixture_digests[baseline_id] = list(fixture_digests.values())
-            controller.baseline("a" * 40, fixture_owner, "drill", "11-1", "11-2", first, fixture_digests)
+            expected = {svc: {"ref": ref, "manifest": "sha256:" + "b" * 64, "config": baseline_id}
+                        for svc, ref in fixture_digests.items()}
+            controller.baseline("a" * 40, fixture_owner, "drill", "11-1", "11-2", first, expected)
             state = controller.state()
             baseline = state["current"]
             check(state["current"]["source"] == "a" * 40 and controller.scheduler() == "observer"
