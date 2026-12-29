@@ -24,6 +24,20 @@ if tool == "systemctl":
     elif "is-enabled" in args or "is-active" in args:
         if "--user" not in args or not (root / "timer-active").exists():
             sys.exit(1)
+    elif ("list-units" in args and "--all" in args) or (
+            "list-unit-files" in args and "--state=enabled,enabled-runtime" not in args):
+        assert not any(name.startswith("polyu-release.") for name in args)
+        if os.environ.get("UNIT_QUERY_DENIED"):
+            sys.exit(1)
+        if "list-units" in args:
+            print("unrelated.service loaded active running")
+            print("polyu-release.service not-found inactive dead")
+            if "--user" in args and (root / "timer-active").exists():
+                print("polyu-release.timer loaded active waiting")
+        else:
+            print("unrelated.service enabled enabled")
+            if "--system" in args and os.environ.get("INACTIVE_TIMER_ENABLED"):
+                print("polyu-release.timer enabled enabled")
     elif "list-unit-files" in args and "--state=enabled,enabled-runtime" in args:
         print("dbus.socket enabled enabled")
         if os.environ.get("OTHER_UNIT"):
@@ -141,6 +155,14 @@ class InstallTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue((self.root / "timer-active").exists())
         self.assertFalse((self.root / ".release-controller").exists())
+
+    def test_observer_refuses_unreadable_or_enabled_inactive_release_units(self):
+        for setting in ("UNIT_QUERY_DENIED", "INACTIVE_TIMER_ENABLED"):
+            with self.subTest(setting=setting):
+                result = self.install("observer", **{setting: "1"})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("observer-preflight", result.stderr)
+                self.assertFalse((self.root / ".release-controller").exists())
 
     def test_active_unrelated_unit_prevents_linger_changes(self):
         result = self.install(OTHER_UNIT="1")

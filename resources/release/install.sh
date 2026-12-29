@@ -22,13 +22,20 @@ export XDG_RUNTIME_DIR="/run/user/$EUID"
 mode=${2:-watchdog}
 [[ "$mode" = watchdog || "$mode" = observer ]] || stop 'Unknown installation mode.'
 
+release_unit_files() {
+    systemctl "$1" list-unit-files --no-legend --no-pager 2>/dev/null |
+        awk '$1 == "polyu-release.service" || $1 == "polyu-release.timer"'
+}
+
 if [[ "$mode" = observer ]]; then
     install_stage=observer-preflight
     /usr/bin/python3 -B -c 'import sys; sys.exit(sys.version_info < (3, 9))'
-    for unit in polyu-release.service polyu-release.timer; do
-        if systemctl is-active --quiet "$unit" || systemctl --user is-active --quiet "$unit"; then
-            stop 'An independent release worker is already active.'
-        fi
+    for manager in --system --user; do
+        loaded=$(systemctl "$manager" list-units --all --plain --no-legend --no-pager 2>/dev/null |
+            awk '($1 == "polyu-release.service" || $1 == "polyu-release.timer") && $2 != "not-found"') ||
+            stop 'The existing release units could not be inspected.'
+        files=$(release_unit_files "$manager") || stop 'The registered release units could not be inspected.'
+        [[ -z "$loaded" && -z "$files" ]] || stop 'An independent release unit is already registered.'
     done
     [[ ! -L "$state" && ! -L "$program" ]] || stop 'The observer path is not private.'
     install -d -m 0700 "$state" "$state/bundles" "$state/results" "$program"
@@ -152,8 +159,8 @@ verify_user_units() {
     [[ -n "$paths" ]] || return 1
     for unit in polyu-release.service polyu-release.timer; do
         if ! existing=$(systemctl --user show "$unit" --property=FragmentPath --value 2>/dev/null); then
-            files=$(systemctl --user list-unit-files "$unit" --no-legend --no-pager) || return 1
-            [[ -z "$files" ]] || return 1
+            files=$(release_unit_files --user) || return 1
+            if awk -v unit="$unit" '$1 == unit {present=1} END {exit !present}' <<<"$files"; then return 1; fi
             existing=
         fi
         if [[ -n "$existing" ]]; then
@@ -330,12 +337,12 @@ systemctl --user daemon-reload
 install_stage=user-unit-reload
 verify_user_units 1 || stop 'The reloaded release units have unexpected dependencies or overrides.'
 install_stage=activate-user-timer
+printf '{"mode":"watchdog","controller":"%s"}\n' "$version" > "$state/.scheduler-$run_id"
+mv -Tf -- "$state/.scheduler-$run_id" "$state/scheduler.json"
 systemctl --user enable polyu-release.timer
 systemctl --user restart polyu-release.timer
 systemctl --user is-active --quiet polyu-release.timer
 unit_hashes record
-printf '{"mode":"watchdog","controller":"%s"}\n' "$version" > "$state/.scheduler-$run_id"
-mv -Tf -- "$state/.scheduler-$run_id" "$state/scheduler.json"
 installed=1
 printf 'installed=yes\nlinger_after=yes\n' >> "$receipt"
 flock -u 9

@@ -2,7 +2,7 @@
 
 `deploy` 工作流在 main 的发布输入变化时构建镜像。构建结果包含四个 GHCR 摘要和依赖审计是否执行的记录，保护发布复用指定构建。路径覆盖 `frontend/public/`、`frontend/index.html`、前端构建配置、`.dockerignore` 和 `resources/format/`。手动工作流名称显示 `deploy <operation> <SHA>`。
 
-main 推送只准备镜像。监控启用时沿用已核验的生产镜像。监督维护如需使用旧发布入口，须显式启用 `POLYU_LEGACY_RELEASE` 并手动选择 `operation=legacy`。登记保护基线后，旧链拒绝写入。保护发布 `operation=release` 须有独立产品上线授权并显式启用 `POLYU_GUARDED_RELEASE`，且核对主线头、必需检查和上次已验证版本到目标的全部差异。
+main 推送只准备镜像。监控启用时沿用已核验的生产镜像。旧版滚动入口在保护基线下拒绝生产写入。保护发布 `operation=release` 须有独立产品上线授权并显式启用 `POLYU_GUARDED_RELEASE`，且核对主线头、必需检查和上次已验证版本到目标的全部差异。
 
 ## 启用观察模式
 

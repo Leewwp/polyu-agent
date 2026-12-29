@@ -196,9 +196,10 @@ class Controller:
         return self.scheduler() == "watchdog" and self.worker_ready()
 
     def scheduler_capabilities(self):
-        def succeeds(*argv):
+        def succeeds(*argv, user=False):
             try:
-                self.command(argv, 10)
+                env = {"XDG_RUNTIME_DIR": f"/run/user/{os.geteuid()}"} if user else None
+                self.command(argv, 10, env=env)
                 return True
             except ReleaseError:
                 return False
@@ -207,8 +208,8 @@ class Controller:
                                or succeeds("systemctl", "is-active", "--quiet", "crond.service"),
                 "atd_available": succeeds("systemctl", "is-active", "--quiet", "atd.service")
                                  and succeeds("at", "-V") and succeeds("atq"),
-                "user_manager": succeeds("systemctl", "--user", "show-environment"),
-                "worker_timer": succeeds("systemctl", "--user", "is-active", "--quiet", "polyu-release.timer")}
+                "user_manager": succeeds("systemctl", "--user", "show-environment", user=True),
+                "worker_timer": succeeds("systemctl", "--user", "is-active", "--quiet", "polyu-release.timer", user=True)}
 
     def observer_check(self):
         fail("observer-mode-required", self.scheduler() == "observer")
@@ -678,7 +679,7 @@ class Controller:
         self.save(state)
 
     def tick(self):
-        fail("observer-cannot-run-watchdog", self.scheduler() != "observer")
+        fail("independent-watchdog-required", self.scheduler() == "watchdog")
         self.tick_deadline = time.monotonic() + TICK_BUDGET
         try:
             self.advance()

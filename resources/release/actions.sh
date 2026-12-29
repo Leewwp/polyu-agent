@@ -62,10 +62,10 @@ deployed_legacy() {
 
 public_probe() {
     local nonce=$1 expected=$2 news=$3
-    local options=()
     [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
-    if [[ "$news" == true ]]; then options=(--news); fi
-    python3 -B resources/release/probe.py --nonce "$nonce" --expected "$expected" "${options[@]}"
+    set -- --nonce "$nonce" --expected "$expected"
+    if [[ "$news" == true ]]; then set -- "$@" --news; fi
+    python3 -B resources/release/probe.py "$@"
 }
 
 confirm_incident() {
@@ -87,14 +87,16 @@ confirm_incident() {
 
 reconcile_incidents() {
     local emit=$1 wanted=${2:-} pending id delivery claimed event
-    pending=$(connect "$program alert-check")
-    while IFS=$'\t' read -r id delivery; do
-        if [[ -n "$wanted" && "$wanted" != "$id" ]]; then continue; fi
-        if [[ -n "$delivery" ]]; then
-            confirm_incident "$id" "$delivery" || true
-        fi
-    done < <(jq -r '.[] | [.id, (.lease.run // "")] | @tsv' <<<"$pending")
-    if [[ "$emit" != true ]]; then return 0; fi
+    if [[ "$emit" != emit-only ]]; then
+        pending=$(connect "$program alert-check")
+        while IFS=$'\t' read -r id delivery; do
+            if [[ -n "$wanted" && "$wanted" != "$id" ]]; then continue; fi
+            if [[ -n "$delivery" ]]; then
+                confirm_incident "$id" "$delivery" || true
+            fi
+        done < <(jq -r '.[] | [.id, (.lease.run // "")] | @tsv' <<<"$pending")
+    fi
+    if [[ "$emit" == false ]]; then return 0; fi
     pending=$(connect "$program alert-check")
     while IFS= read -r event; do
         id=$(jq -er '.id' <<<"$event")
@@ -134,7 +136,7 @@ verified_site() {
     report=$(connect "$program inspect") || return 1
     jq -e '.all_healthy and .public_matches_origin' <<<"$report" >/dev/null || return 1
     fingerprint=$(jq -er '.fingerprint' <<<"$report") || return 1
-    news=$(jq -er '.news' <<<"$report") || return 1
+    news=$(jq -er '.news | select(type == "boolean") | tostring' <<<"$report") || return 1
     public_probe "$run-monitor" "$fingerprint" "$news" >/dev/null
 }
 
@@ -225,14 +227,16 @@ case "$OPERATION" in
         ;;
     monitor)
         [[ "$MONITOR_ENABLED" == enabled ]]
-        reconcile_incidents true
         mode=$(connect "$program scheduler-mode")
         if [[ "$mode" = observer ]]; then
+            reconcile_incidents false
             outcome=unhealthy
             if connect "$program observer-check" && verified_site; then outcome=healthy; fi
             connect "$program observer-sample $run $outcome"
+            reconcile_incidents emit-only
             [[ "$outcome" = healthy ]]
         else
+            reconcile_incidents true
             connect "$timer && $program worker-check"
             verified_site
             connect "$program monitor-beat"

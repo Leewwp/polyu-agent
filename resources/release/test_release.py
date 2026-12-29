@@ -119,7 +119,7 @@ class ReleaseTest(unittest.TestCase):
             c.stage(RUN, "polyu", "fixture")
         with self.assertRaisesRegex(ReleaseError, "independent-watchdog-required"):
             c.repair(BASE, NEXT)
-        with self.assertRaisesRegex(ReleaseError, "observer-cannot-run-watchdog"):
+        with self.assertRaisesRegex(ReleaseError, "independent-watchdog-required"):
             c.tick()
         self.assertIsNone(c.state()["tx"])
         self.assertFalse(c.switches)
@@ -134,6 +134,18 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(c.state()["freeze"]["reason"], "observer-health-checks-failed")
         self.assertEqual(len(c.pending_alerts()), 1)
         self.assertFalse(c.switches)
+
+    def test_scheduler_capabilities_use_actual_user_runtime_directory(self):
+        c = self.controller
+        calls = []
+        def command(args, timeout, env):
+            calls.append((args, env))
+            return ""
+        with patch.object(c, "command", command):
+            self.assertTrue(c.scheduler_capabilities()["user_manager"])
+        user_calls = [(args, env) for args, env in calls if "--user" in args]
+        self.assertEqual(len(user_calls), 2)
+        self.assertTrue(all(env == {"XDG_RUNTIME_DIR": f"/run/user/{os.geteuid()}"} for _, env in user_calls))
 
     def test_queued_release_expired_without_switch(self):
         c = self.controller
