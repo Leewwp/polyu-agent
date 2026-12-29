@@ -199,7 +199,8 @@ def main():
                 (root / name).write_text("-- isolated release drill\n")
             controller.env_file.touch(mode=0o600)
             os.chmod(controller.env_file, 0o600)
-            controller.bundle_directory.mkdir(parents=True)
+            controller.directory.mkdir(mode=0o700)
+            controller.bundle_directory.mkdir()
             (controller.directory / "results").mkdir()
             (controller.directory / "config.key").write_bytes(secrets.token_bytes(32))
             controller.compose(root, "up", "-d", "--wait", "--pull", "never", timeout=90)
@@ -235,6 +236,9 @@ def main():
                                  "deadline": release.time.time() + 120})
                 controller.save(state)
 
+            governance = "d" * 40
+            check(controller.commission_verify(governance, "a" * 40, capture=True)["services"] == 9,
+                  "commissioning snapshot did not include every runtime service")
             controller.heartbeat()
             controller.fixture_digests[baseline_id] = list(fixture_digests.values())
             controller.baseline("a" * 40, fixture_owner, "drill", "11-1", "11-2", first, fixture_digests)
@@ -247,7 +251,30 @@ def main():
             check(controller.inventory() == inventory and controller.state()["tx"] is None,
                   "baseline registration or monitor changed running containers")
             check(controller.worker_ready() and controller.monitor_ready(controller.state()), "monitor is not ready")
-            print("PASS: baseline registration and monitoring kept container IDs, start times, and images.", flush=True)
+            receipt = controller.commission_verify(governance, "a" * 40, capture=False)
+            check(receipt == {"source": "a" * 40, "runtime_unchanged": True, "services": 9}, "safe receipt was not returned")
+            (root / release.FILES[1]).write_bytes(b"-- changed privately\n")
+            try:
+                controller.commission_verify(governance, "a" * 40, capture=False)
+            except release.ReleaseError as exc:
+                check(str(exc) == "commissioning-runtime-drift", "unexpected drift rejection")
+            else:
+                raise RuntimeError("commissioning accepted modified runtime configuration")
+            (root / release.FILES[1]).write_text("-- isolated release drill\n")
+            print("PASS: host-only comparison kept nine containers unchanged and rejected configuration drift.", flush=True)
+            idle_state = controller.state()
+            controller.fail_origin = True
+            for index in range(3):
+                state = controller.state()
+                state["baseline_probe"] = {"at": 0, "misses": index}
+                controller.save(state)
+                controller.tick()
+            check(controller.state()["freeze"]["reason"] == "baseline-origin-or-runtime-unhealthy"
+                  and len(controller.pending_alerts()) == 1 and controller.inventory() == inventory,
+                  "unsupervised idle origin failure did not freeze safely")
+            controller.fail_origin = False
+            controller.save(idle_state)
+            print("PASS: independent host froze and queued one incident while the release inbox was offline.", flush=True)
             bad_inbox = controller.inbox / "12-1"
             bad_inbox.mkdir(parents=True)
             (bad_inbox / "request.json").write_text('{"source":"invalid-build"}')

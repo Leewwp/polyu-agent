@@ -34,7 +34,8 @@ CI 使用 GitHub Actions 的 production 环境密钥，仅允许 main 分支部�
 | `DEPLOY_HOST` | 部署机 IP |
 | `DEPLOY_USER` | SSH 用户 |
 | `DEPLOY_SSH_KEY` | 专用 SSH 私钥全文 |
-| `DEPLOY_HOST_FINGERPRINT` | 经可信渠道核对的 SSH 主机公钥 SHA256 指纹，用于保护发布 |
+| `DEPLOY_HOST_FINGERPRINT` | 经可信渠道核对的 SSH 主机公钥 SHA256 指纹 |
+| `DEPLOY_HOST_PUBLIC_KEYS` | 与固定指纹匹配的可信主机公钥列表 |
 
 服务器不存任何长期 GitHub 凭据：每次部署用一次性 `GITHUB_TOKEN` 登录 GHCR 拉取后即 logout。
 
@@ -73,7 +74,7 @@ admin 初始口令：`polyu-prod.env` 的 `RAGENT_BOOTSTRAP_ADMIN_PASSWORD`；�
 
 ## 日常部署
 
-main 上的发布输入变化构建四镜像并记录 GHCR 摘要。保护发布启用后，由受信发布方在核对全部待上线变更和前序生产版本后，使用已通过检查的构建 run 发起发布。保护通道启用前沿用旧发布。发布状态、首次登记、健康探针、恢复与值守见[发布保护手册](../resources/release/README.md)。
+main 上的发布输入变化构建四镜像并记录 GHCR 摘要。保护发布启用后，由受信发布方在核对全部待上线变更和前序生产版本后，使用已通过检查的构建 run 发起发布。main 推送只准备镜像。旧版入口仅允许在专门授权下手动执行。发布状态、首次登记、健康探针、恢复与值守见[发布保护手册](../resources/release/README.md)。
 
 ## 数据库升级（新环境首启外）
 

@@ -5,8 +5,6 @@ umask 077
 root=/opt/polyu
 run="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
 [[ "$run" =~ ^[1-9][0-9]{0,18}-[1-9][0-9]{0,5}$ ]]
-[[ "$DEPLOY_HOST" =~ ^[A-Za-z0-9.-]+$ && "$DEPLOY_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]
-[[ "$DEPLOY_HOST_FINGERPRINT" =~ ^SHA256:[A-Za-z0-9+/]{43}$ ]]
 [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
 owner=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | LC_ALL=C tr '[:upper:]' '[:lower:]')
 inbox="$root/.release-inbox/$run"
@@ -14,19 +12,10 @@ program='/usr/bin/python3 -B /opt/polyu/.release-controller/current/release.py'
 timer='export XDG_RUNTIME_DIR=/run/user/$(id -u); systemctl --user is-enabled --quiet polyu-release.timer && systemctl --user is-active --quiet polyu-release.timer'
 local_tmp=$(mktemp -d)
 trap 'rm -rf -- "$local_tmp"' EXIT
-printf '%s\n' "$DEPLOY_KEY" > "$local_tmp/key"
-unset DEPLOY_KEY
-ssh-keyscan -T 10 "$DEPLOY_HOST" > "$local_tmp/scanned" 2>/dev/null
-while IFS= read -r key; do
-    printf '%s\n' "$key" > "$local_tmp/line"
-    if [[ $(ssh-keygen -lf "$local_tmp/line" -E sha256 | awk '{print $2}') == "$DEPLOY_HOST_FINGERPRINT" ]]; then
-        printf '%s\n' "$key" >> "$local_tmp/known"
-    fi
-done < "$local_tmp/scanned"
-[[ -s "$local_tmp/known" ]]
-opts=(-i "$local_tmp/key" -o "UserKnownHostsFile=$local_tmp/known" -o StrictHostKeyChecking=yes -o BatchMode=yes
-      -o IdentitiesOnly=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=2)
-remote="$DEPLOY_USER@$DEPLOY_HOST"
+source resources/release/ssh_transport.sh
+pin_production_host "$local_tmp" || { echo 'The trusted production SSH host settings are invalid.' >&2; exit 1; }
+opts=(-F "$local_tmp/ssh_config")
+remote=production
 cleanup() {
     if [[ ${created:-0} == 1 ]]; then
         ssh "${opts[@]}" "$remote" "rm -rf -- $inbox" < /dev/null >/dev/null 2>&1 || true
@@ -113,18 +102,17 @@ reconcile_incidents() {
         if [[ -n "$wanted" && "$wanted" != "$id" ]]; then continue; fi
         claimed=$(connect "$program alert-claim $id $run")
         if [[ "$claimed" == true ]]; then
-            jq '{id,source,reason,synthetic}' <<<"$event"
-            printf 'Incident %s\n\n```json\n%s\n```\n' "$id" "$(jq '{id,source,reason,synthetic}' <<<"$event")" >> "$GITHUB_STEP_SUMMARY"
+            printf 'Incident %s\n' "$id" >> "$GITHUB_STEP_SUMMARY"
             printf 'incident=%s\n' "$id" >> "$GITHUB_OUTPUT"
+            printf 'synthetic=%s\n' "$(jq -er 'if .synthetic == true then "true" else "false" end' <<<"$event")" >> "$GITHUB_OUTPUT"
             return 0
         fi
     done < <(jq -c '.[]' <<<"$pending")
     return 0
 }
 
-case "$OPERATION" in
-    inspect)
-        python3 -B - <<'PY' | connect "/usr/bin/python3 -B -"
+checkout_controller() {
+    python3 -B - "$@" <<'PY' | connect "/usr/bin/python3 -B -"
 import json
 import sys
 from pathlib import Path
@@ -135,10 +123,39 @@ directory = Path("resources/release")
 print("import sys, types")
 print("p = sys.modules['probe'] = types.ModuleType('probe')")
 print("exec(" + json.dumps((directory / "probe.py").read_text(), ensure_ascii=False) + ", p.__dict__)")
-print("sys.argv = ['release.py', 'inspect']")
+print("sys.argv = " + repr(["release.py", *sys.argv[1:]]))
 print("EMBEDDED_VERSION = " + repr(controller_version(directory)))
 print((directory / "release.py").read_text())
 PY
+}
+
+case "$OPERATION" in
+    legacy)
+        github_main
+        connect "test ! -f $root/release-state/control.json || /usr/bin/python3 -c 'import json, sys; sys.exit(json.load(open(\"$root/release-state/control.json\"))[\"current\"] is not None)'" \
+            >/dev/null || { echo 'Guarded release is enrolled or unavailable.' >&2; exit 1; }
+        upload deploy/polyu-prod.compose.yaml resources/database/schema_pg.sql resources/database/init_data_pg.sql
+        github_main
+        { printf '%s\n' "$GH_TOKEN"; cat resources/release/legacy_roll.sh; } |
+            connect "IFS= read -r GHCR_TOKEN && export GHCR_TOKEN && exec /usr/bin/bash -se -- '$owner' '${GITHUB_SHA:0:12}' '$run'" \
+                >/dev/null 2>&1 || { echo 'The protected legacy rollout did not complete.' >&2; exit 1; }
+        ;;
+    snapshot)
+        github_main
+        [[ "$PREVIOUS" =~ ^[0-9a-f]{40}$ ]]
+        checkout_controller commission-start "$GITHUB_SHA" "$PREVIOUS" |
+            jq -c '{source, runtime_unchanged, services}' | sed 's/^/PolyUGuide snapshot /'
+        ;;
+    inspect)
+        snapshot=null
+        if [[ -n "$PREVIOUS" ]]; then
+            [[ "$PREVIOUS" =~ ^[0-9a-f]{40}$ ]]
+            snapshot=$(connect "$program commission-check $GITHUB_SHA $PREVIOUS")
+        fi
+        report=$(checkout_controller inspect)
+        jq -c --argjson snapshot "$snapshot" '{snapshot: $snapshot, current: (if .current then .current | {source, build} else null end), all_healthy,
+                public_matches_origin, transaction: (if .transaction then .transaction | {id, phase} else null end),
+                frozen: (.freeze != null), worker_ready, monitor_ready, alert_tested, alerts_pending, controller}'             <<<"$report" | sed 's/^/PolyUGuide inspection /'
         ;;
     install)
         github_main
@@ -160,18 +177,16 @@ PY
             workflow=$(jq -er '.current.build' <<<"$before")
             [[ "$workflow" =~ ^[1-9][0-9]{0,18}-[1-9][0-9]{0,5}$ && ${workflow%-*} == "$BUILD_RUN" ]]
         fi
-        jq '{all_healthy,origin_error,public_error,public_matches_origin}' <<<"$before"
         fingerprint=$(jq -er '.fingerprint' <<<"$before")
-        if ! public_probe "$run" "$fingerprint" "$(jq -r '.news' <<<"$before")"; then
+        if ! public_probe "$run" "$fingerprint" "$(jq -r '.news' <<<"$before")" >/dev/null; then
             echo '::error::The Actions public probe did not confirm the host origin. Review the host and Actions probe results above.'
             exit 1
         fi
-        connect "$program enroll $PREVIOUS $owner $COMPATIBILITY $workflow $run $fingerprint $pins"
+        connect "$program enroll $PREVIOUS $owner $COMPATIBILITY $workflow $run $fingerprint $pins" >/dev/null
         ;;
     alert-test)
         github_main
         connect "$program alert-test $run"
-        reconcile_incidents true "$run"
         ;;
     alert-ack)
         [[ -z "$ALERT_RUN" || "$ALERT_RUN" =~ ^[1-9][0-9]{0,18}-[1-9][0-9]{0,5}$ ]]
@@ -180,14 +195,16 @@ PY
     monitor)
         [[ "$MONITOR_ENABLED" == enabled ]]
         reconcile_incidents true
-        connect "$timer && $program worker-check && $program monitor-beat"
+        connect "$timer && $program worker-check"
         report=$(connect "$program inspect")
         jq -e '.all_healthy and .public_matches_origin' <<<"$report" >/dev/null
         public_probe "$run-monitor" "$(jq -er '.fingerprint' <<<"$report")" "$(jq -r '.news' <<<"$report")" >/dev/null
+        connect "$program monitor-beat"
         ;;
     observe)
-        [[ "$MONITOR_ENABLED" == enabled ]]
+        [[ "$MONITOR_ENABLED" == enabled && "$PREVIOUS" =~ ^[0-9a-f]{40}$ ]]
         for sample in {0..10}; do
+            receipt=$(connect "$program commission-check $GITHUB_SHA $PREVIOUS")
             report=$(connect "$timer && $program inspect")
             jq -e '.current and .all_healthy and .public_matches_origin and .alert_tested and
                    .worker_ready and .monitor_ready and (.alerts_pending == 0) and
@@ -195,8 +212,8 @@ PY
             fingerprint=$(jq -er '.fingerprint' <<<"$report")
             public_probe "$run-observation-$sample" "$fingerprint" "$(jq -r '.news' <<<"$report")" >/dev/null
             jq -c --argjson sample "$sample" --argjson time "$(date +%s)" '
-                {sample: $sample, time: $time, running, fingerprint, controller, current, configured, legacy_files}
-            ' <<<"$report" | sed 's/^/PolyUGuide monitor sample /'
+                {sample: $sample, time: $time, source, runtime_unchanged, services}
+            ' <<<"$receipt" | sed 's/^/PolyUGuide monitor sample /'
             if (( sample < 10 )); then sleep 60; fi
         done
         ;;
@@ -257,11 +274,11 @@ PY
                         expected=$(jq -er '.fingerprint' <<<"$cargo")
                         [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
                         result=failed
-                        if public_probe "$run-$step" "$expected" "$(jq -r '.candidate.news' <<<"$cargo")"; then result=passed; fi
+                        if public_probe "$run-$step" "$expected" "$(jq -r '.candidate.news' <<<"$cargo")" >/dev/null; then result=passed; fi
                         connect "$program ack $run $expected $result" || true
                         ;;
                     verified|recovered|aborted|frozen)
-                        echo "$cargo" | jq .
+                        jq '{id, phase}' <<<"$cargo"
                         echo "Release $run ended in $phase." >> "$GITHUB_STEP_SUMMARY"
                         if [[ "$phase" == frozen ]]; then reconcile_incidents true "$run"; fi
                         [[ "$phase" == verified ]]

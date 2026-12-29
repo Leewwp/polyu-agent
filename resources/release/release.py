@@ -227,6 +227,44 @@ class Controller:
                                       "status": status, "health": health}
         return found
 
+    def commissioning_snapshot(self):
+        config = self.config(self.root)
+        self.verify_runtime_config(self.root)
+        live = self.inventory()
+        fail("commissioning-runtime-unhealthy", self.ready(live))
+        container_ids = [live[service]["container"] for service in SERVICE_ORDER]
+        template = "{{json .Config}} {{json .HostConfig}} {{json .Mounts}} {{json .NetworkSettings.Networks}}"
+        runtime = self.docker("inspect", "--format", template, *container_ids).splitlines()
+        fail("commissioning-runtime-config-unavailable", len(runtime) == len(container_ids))
+        site = self.verify_site(self.news(config), "commissioning")
+        fail("commissioning-origin-public-mismatch", site == self.verify_site(self.news(config), "commissioning", public=True))
+        return {"inventory": live, "runtime_config": hashlib.sha256(encode(runtime)).hexdigest(), "site": site,
+                "compose": hashlib.sha256(encode(config)).hexdigest(), "env": digest(self.env_file),
+                "files": {name: digest(self.root / name) for name in FILES}}
+
+    def commission_verify(self, governance, source, capture):
+        fail("invalid-commissioning-anchor", valid(governance, SHA) and valid(source, SHA))
+        self.directory.mkdir(mode=0o700, exist_ok=True)
+        fail("untrusted-commissioning-directory", not self.directory.is_symlink()
+             and self.directory.stat().st_uid == os.geteuid() and not self.directory.stat().st_mode & 0o077)
+        path = self.directory / ("commission-" + governance + ".json")
+        with self.locked(wait=False):
+            state = self.state()
+            fail("commissioning-production-frozen-or-active", not state["tx"] and not state["freeze"])
+            snapshot = {"source": source, "runtime": self.commissioning_snapshot()}
+            prior = read(path, None)
+            if capture and prior is None:
+                fail("commissioning-existing-enrollment", state["current"] is None)
+                files = self.configured_images(self.config(self.root))
+                fail("commissioning-unexpected-base", len(files) == len(IMAGES)
+                     and all(ref.endswith((":" + source[:12], ":" + source)) for ref in files.values()))
+                write_bytes(path, encode(snapshot))
+            else:
+                fail("commissioning-runtime-drift", snapshot == prior)
+            if not capture:
+                fail("commissioning-baseline-not-enrolled", state["current"] and state["current"]["source"] == source)
+            return {"source": source, "runtime_unchanged": True, "services": len(SERVICE_ORDER)}
+
     def ready(self, inventory):
         return all(inventory.get(svc, {}).get("status") == "running"
                    and inventory[svc]["health"] == "healthy" for svc in SERVICE_ORDER)
@@ -546,10 +584,40 @@ class Controller:
             state["blocked"].append(tx["candidate"]["source"])
         self.save(state)
 
+    def monitor_baseline(self, state):
+        current = state["current"]
+        if not current or state["freeze"] or (state["tx"] and state["tx"]["phase"] in ACTIVE):
+            return
+        sampled_at = time.time()
+        previous = state.get("baseline_probe") or {}
+        if sampled_at - previous.get("at", 0) < 60:
+            return
+        misses = previous.get("misses", 0)
+        reason = None
+        try:
+            inventory = self.inventory()
+            self.owned(inventory, current, exact=True)
+            fail("baseline-unhealthy", self.ready(inventory))
+            self.verify_site(current["news"], "idle-baseline")
+            misses = 0
+        except ReleaseError:
+            misses += 1
+            if misses >= 3:
+                reason = "baseline-origin-or-runtime-unhealthy"
+        if reason is None and state.get("monitor_at") and not self.monitor_ready(state):
+            reason = "independent-monitor-stale"
+        state["baseline_probe"] = {"at": sampled_at, "misses": misses}
+        if reason:
+            ident = f"9{time.time_ns() // 1000000}-1"
+            state["freeze"] = {"id": ident, "source": current["source"], "reason": reason}
+            state["alerts"][ident] = {**state["freeze"], "synthetic": False}
+        self.save(state)
+
     def tick(self):
         self.tick_deadline = time.monotonic() + TICK_BUDGET
         try:
             self.advance()
+            self.monitor_baseline(self.state())
             self.heartbeat()
         finally:
             self.tick_deadline = None
@@ -834,6 +902,10 @@ def main():
     commands.add_parser("version")
     commands.add_parser("tick")
     commands.add_parser("inspect")
+    for action in ("commission-start", "commission-check"):
+        commission = commands.add_parser(action)
+        commission.add_argument("governance")
+        commission.add_argument("source")
     enroll = commands.add_parser("enroll")
     enroll.add_argument("source")
     enroll.add_argument("owner")
@@ -872,6 +944,10 @@ def main():
     try:
         if args.command == "version":
             print(controller.version)
+            return
+        if args.command in ("commission-start", "commission-check"):
+            print(json.dumps(controller.commission_verify(args.governance, args.source,
+                                                       capture=args.command == "commission-start")))
             return
         state = controller.state()
         if args.command == "inspect":

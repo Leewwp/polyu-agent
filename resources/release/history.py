@@ -22,7 +22,7 @@ def deployed(entries):
                        for s in j["steps"]) for j in entries)
 
 
-def latest(repo):
+def latest_rollout(repo):
     endpoint = f"repos/{repo}/actions/workflows/deploy.yml/runs?branch=main&status=success&per_page=100"
     for run in json.loads(api(endpoint))["workflow_runs"]:
         if run["event"] not in ("push", "workflow_dispatch") or run["path"] != ".github/workflows/deploy.yml":
@@ -31,8 +31,12 @@ def latest(repo):
             sha = run["head_sha"]
             if not re.fullmatch("[a-f0-9]{40}", sha):
                 raise ValueError("invalid SHA")
-            return sha
+            return {"source": sha, "run": run["id"], "attempt": run["run_attempt"]}
     raise ValueError("no successful production rollout in recent deployment history")
+
+
+def latest(repo):
+    return latest_rollout(repo)["source"]
 
 
 def digest_for(log, image, sha):
@@ -62,11 +66,14 @@ def historical(repo, run, attempt, sha):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("repo")
+    parser.add_argument("--rollout", action="store_true")
     parser.add_argument("--run", type=int)
     parser.add_argument("--attempt", type=int)
     parser.add_argument("--sha")
     args = parser.parse_args()
     if args.run:
         print(json.dumps(historical(args.repo, args.run, args.attempt, args.sha), separators=(",", ":")))
+    elif args.rollout:
+        print(json.dumps(latest_rollout(args.repo)))
     else:
         print(latest(args.repo))

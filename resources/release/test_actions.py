@@ -2,7 +2,6 @@ import json
 import os
 import subprocess
 import tempfile
-import textwrap
 import unittest
 from pathlib import Path
 
@@ -18,16 +17,25 @@ from pathlib import Path
 
 tool = Path(sys.argv[0]).name
 args = sys.argv[1:]
-if tool == "ssh-keyscan":
-    print("fixture-host-key")
-elif tool == "ssh-keygen":
-    print("256 SHA256:" + "a" * 43)
+if tool == "ssh-keygen":
+    print("256 SHA256:" + ("a" if sys.stdin.read().strip() == "ssh-ed25519 TEST" else "b") * 43)
 elif tool == "ssh":
-    if args[-1].endswith("alert-check"):
+    Path("ssh-invoked").touch()
+    assert args[:1] == ["-F"] and args[2] == "production"
+    config = Path(args[1]).read_text()
+    assert "HostKeyAlias polyu-production" in config and "GlobalKnownHostsFile /dev/null" in config
+    assert (Path(args[1]).parent / "known_hosts").read_text() == "polyu-production ssh-ed25519 TEST\n"
+    if args[-1] == "/usr/bin/python3 -B -":
+        sys.stdin.read()
+        print(json.dumps({"current": {"source": "live", "build": "42-7", "images": ["PRIVATE"]},
+                          "controller": "controller", "running": {"app": "PRIVATE_CONTAINER"},
+                          "configured": {"config": "PRIVATE_CONFIG"}, "fingerprint": "PRIVATE_HASH"}))
+    elif args[-1].endswith("alert-check"):
         print("[]")
     elif " status " in args[-1]:
         print('{"phase":"verified"}')
 elif tool == "scp":
+    assert args[:1] == ["-F"] and args[-1].startswith("production:")
     request = next(value for value in args if Path(value).name == "request.json")
     shutil.copyfile(request, "captured-request.json")
 elif tool == "gh":
@@ -64,14 +72,14 @@ class ActionsTest(unittest.TestCase):
         fixture = tools / "fixture"
         fixture.write_text("#!/usr/bin/env python3\n" + TOOLS)
         fixture.chmod(0o700)
-        for name in ("gh", "ssh", "scp", "ssh-keyscan", "ssh-keygen"):
+        for name in ("gh", "ssh", "scp", "ssh-keygen"):
             (tools / name).symlink_to(fixture)
         self.env = {**os.environ, "PATH": f"{tools}:{os.environ['PATH']}", "GIT_CONFIG_GLOBAL": "/dev/null",
                     "GIT_CONFIG_SYSTEM": "/dev/null", "GITHUB_REPOSITORY": "fixture/repo", "GITHUB_REPOSITORY_OWNER": "fixture",
                     "GITHUB_RUN_ID": "43", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REF": "refs/heads/main",
                     "GITHUB_STEP_SUMMARY": str(self.root / "summary"), "GITHUB_OUTPUT": str(self.root / "outputs"),
                     "DEPLOY_HOST": "deploy.invalid", "DEPLOY_USER": "fixture", "DEPLOY_KEY": "synthetic-key",
-                    "DEPLOY_HOST_FINGERPRINT": "SHA256:" + "a" * 43, "GH_TOKEN": "synthetic-token", "OPERATION": "release",
+                    "DEPLOY_HOST_FINGERPRINT": "SHA256:" + "a" * 43, "DEPLOY_HOST_PUBLIC_KEYS": "ssh-ed25519 TEST", "GH_TOKEN": "synthetic-token", "OPERATION": "release",
                     "COMPATIBILITY": "fixture", "BUILD_RUN": "42"}
         self.git("init", "-q")
         (self.root / "pom.xml").write_text("baseline")
@@ -122,14 +130,25 @@ class ActionsTest(unittest.TestCase):
 
     def test_legacy_requires_main_under_the_deployment_lock_before_ssh(self):
         workflow = (RELEASE.parents[1] / ".github" / "workflows" / "deploy.yml").read_text()
-        _, _, legacy = workflow.partition("  legacy-deploy:\n")
-        lock, _, after = legacy.partition("      - name: Require the current main head before legacy deployment\n")
-        self.assertIn("concurrency: deploy-production", lock)
-        self.assertNotIn("ssh-action", lock)
-        script = after.split("        run: |\n", 1)[1].split("\n\n", 1)[0]
-        env = {**self.env, "GITHUB_SHA": self.env["PREVIOUS"], "FIXTURE_MAIN": "a" * 40}
-        result = subprocess.run(["bash", "-e", "-c", textwrap.dedent(script)], env=env, capture_output=True, text=True)
+        legacy = workflow.split("  legacy-deploy:\n", 1)[1].split("  production:\n", 1)[0]
+        self.assertIn("concurrency: deploy-production", legacy)
+        env = {**self.env, "GITHUB_SHA": self.env["PREVIOUS"], "FIXTURE_MAIN": "a" * 40, "OPERATION": "legacy"}
+        result = subprocess.run(["bash", str(RELEASE / "actions.sh")], cwd=self.root, env=env,
+                                capture_output=True, text=True)
         self.assertNotEqual(0, result.returncode)
-        self.assertIn("legacy deploy was superseded", result.stdout)
-        env["FIXTURE_MAIN"] = env["GITHUB_SHA"]
-        subprocess.run(["bash", "-e", "-c", textwrap.dedent(script)], env=env, check=True)
+        self.assertFalse((self.root / "ssh-invoked").exists())
+
+    def test_wrong_pinned_key_stops_before_transport(self):
+        self.env["DEPLOY_HOST_PUBLIC_KEYS"] = "ssh-ed25519 WRONG"
+        result = self.release("frontend.txt")
+        self.assertNotEqual(0, result.returncode)
+        self.assertFalse((self.root / "ssh-invoked").exists())
+
+    def test_inspect_does_not_publish_runtime_configuration(self):
+        env = {**self.env, "GITHUB_SHA": self.env["PREVIOUS"], "OPERATION": "inspect", "PREVIOUS": ""}
+        result = subprocess.run(["bash", str(RELEASE / "actions.sh")], cwd=self.root, env=env,
+                                capture_output=True, text=True)
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertNotIn("PRIVATE", result.stdout + result.stderr)
+        payload = json.loads(result.stdout.split("PolyUGuide inspection ", 1)[1])
+        self.assertEqual({"source": "live", "build": "42-7"}, payload["current"])
