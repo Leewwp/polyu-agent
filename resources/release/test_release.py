@@ -426,6 +426,22 @@ class ReleaseTest(unittest.TestCase):
             image["descriptor"]["digest"] = manifest
             self.assertFalse(controller.baseline_identity(BASE, "fixture", expected, cfg, live)[1]["polyu-es"]["verified"])
 
+    def test_read_only_image_evidence_accepts_the_predecessor_controller_state(self):
+        controller = self.controller
+        state = controller.state()
+        controller.save({**state, "current": None})
+        release.write_bytes(controller.directory / "scheduler.json",
+                            release.encode({"mode": "observer", "controller": "f" * 64}))
+        self.assertEqual("unverified", controller.scheduler())
+        with patch.object(controller, "config", return_value={}), patch.object(
+                controller, "baseline_identity", return_value=({}, {})) as match:
+            controller.image_evidence(BASE, "fixture", {})
+            match.assert_called_once()
+            self.assertIsNone(controller.state()["current"])
+            controller.save({**controller.state(), "freeze": {"id": RUN}})
+            with self.assertRaisesRegex(ReleaseError, "commissioning-production-frozen-or-active"):
+                controller.image_evidence(BASE, "fixture", {})
+
     def test_running_manifest_is_tied_to_the_immutable_container_and_image_ids(self):
         controller = self.controller
         runtime = {"container": "a" * 64, "id": "sha256:" + "b" * 64}

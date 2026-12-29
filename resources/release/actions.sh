@@ -223,6 +223,7 @@ case "$OPERATION" in
     image-evidence)
         github_main
         [[ "$PREVIOUS" =~ ^[0-9a-f]{40}$ && "$BUILD_RUN" =~ ^[1-9][0-9]{0,18}$ ]]
+        [[ "$(connect "$program scheduler-mode")" == observer ]]
         historical_oci
         checkout_controller image-evidence "$PREVIOUS" "$owner" "$expected"
         ;;

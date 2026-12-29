@@ -476,9 +476,13 @@ class Controller:
 
     def image_evidence(self, source, owner, expected):
         fail("invalid-baseline", valid(source, SHA) and valid(owner, r"[a-z0-9][a-z0-9-]*"))
-        self.observer_check()
-        fail("commissioning-existing-enrollment", self.state()["current"] is None)
-        _, checks = self.baseline_identity(source, owner, expected, self.config(self.root), self.inventory())
+        state = self.state()
+        fail("commissioning-existing-enrollment", state["current"] is None)
+        fail("commissioning-production-frozen-or-active", not state["tx"] and not state["freeze"])
+        live = self.inventory()
+        fail("observer-runtime-unhealthy", self.ready(live))
+        self.verify_runtime_config(self.root)
+        _, checks = self.baseline_identity(source, owner, expected, self.config(self.root), live)
         self.report_image_evidence(checks)
 
     def report_image_evidence(self, checks):
