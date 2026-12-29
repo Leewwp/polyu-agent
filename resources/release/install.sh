@@ -1,5 +1,12 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
+export LC_ALL=C
+install_stage=invocation
+trap 'printf "PolyUGuide monitor install failed at %s.\n" "$install_stage" >&2' ERR
+stop() {
+    printf 'PolyUGuide monitor install failed at %s. %s\n' "$install_stage" "$1" >&2
+    exit 1
+}
 umask 077
 : "${1:?release run ID}"
 [[ "$1" =~ ^[1-9][0-9]{0,18}-[1-9][0-9]{0,5}$ ]]
@@ -13,50 +20,82 @@ program="$root/.release-controller"
 units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 export XDG_RUNTIME_DIR="/run/user/$EUID"
 
-systemctl --user show-environment >/dev/null
+install_stage=user-systemd
+systemctl --user show-environment >/dev/null 2>&1
+install_stage=system-unit-conflict
 for unit in polyu-release.service polyu-release.timer; do
     if systemctl is-enabled --quiet "$unit" || systemctl is-active --quiet "$unit"; then
-        echo 'An existing system release unit conflicts with the deployment user timer.' >&2
-        exit 1
+        stop 'An existing system release unit conflicts with the deployment user timer.'
     fi
 done
+install_stage=python-compatibility
 /usr/bin/python3 -B -c 'import sys; sys.exit(sys.version_info < (3, 9))'
+install_stage=systemd-compatibility
 systemd_version=$(systemctl --version | awk 'NR == 1 {print $2}')
-[[ "$systemd_version" =~ ^[0-9]+$ && "$systemd_version" -ge 240 ]]
+[[ "$systemd_version" =~ ^[0-9]+$ && "$systemd_version" -ge 240 ]] || stop 'The user manager needs systemd 240 or newer.'
+install_stage=compose-version
 compose_version=$(docker compose version --short)
 [[ -n "$compose_version" ]]
+install_stage=linger-state
 original_linger=$(loginctl show-user "$EUID" --property=Linger --value)
-[[ "$original_linger" = yes || "$original_linger" = no ]]
+[[ "$original_linger" = yes || "$original_linger" = no ]] || stop 'The original linger state is unavailable.'
+vendor_bus() {
+    local unit=$1 fragment dropins path
+    local -a dropin_paths
+    fragment=$(systemctl --user show "$unit" --property=FragmentPath --value)
+    [[ "$fragment" =~ ^(/usr)?/lib/systemd/user/(dbus\.socket|dbus\.service|dbus-broker\.service)$ ]] || return 1
+    dropins=$(systemctl --user show "$unit" --property=DropInPaths --value)
+    [[ -n "$dropins" ]] || return 0
+    read -r -a dropin_paths <<<"$dropins"
+    for path in "${dropin_paths[@]}"; do
+        [[ "$path" =~ ^(/usr)?/lib/systemd/user/ ]] || return 1
+    done
+}
 if [[ "$original_linger" = no ]]; then
+    install_stage=other-user-units
     units_enabled=$(systemctl --user list-unit-files --state=enabled,enabled-runtime --no-legend --no-pager)
-    if [[ -n $(awk '$1 != "polyu-release.timer" && NF {print $1}' <<<"$units_enabled") ]]; then
-        echo 'Enabling linger would extend unrelated user units.' >&2
-        exit 1
-    fi
+    units_active=$(systemctl --user list-units --state=active,activating --type=service,timer,socket,path --plain --no-legend --no-pager)
+    while IFS= read -r unit; do
+        case "$unit" in
+            dbus.socket|dbus.service|dbus-broker.service)
+                vendor_bus "$unit" || stop 'The user bus has a non-vendor definition or override.' ;;
+            polyu-release.service|polyu-release.timer) ;;
+            *.service)
+                if awk -v unit="$unit" '$1 == unit {found=1} END {exit !found}' <<<"$units_enabled" ||
+                   [[ $(systemctl --user show "$unit" --property=MainPID --value) != 0 ]]; then
+                    stop 'Enabling linger would extend unrelated user units.'
+                fi
+                ;;
+            *) stop 'Enabling linger would extend unrelated user units.' ;;
+        esac
+    done < <(printf '%s\n%s\n' "$units_enabled" "$units_active" | awk 'NF {print $1}' | sort -u)
 fi
+install_stage=user-unit-conflict
 for unit in polyu-release.service polyu-release.timer; do
-    if ! existing=$(systemctl --user show "$unit" --property=FragmentPath --value); then
+    if ! existing=$(systemctl --user show "$unit" --property=FragmentPath --value 2>/dev/null); then
         files=$(systemctl --user list-unit-files "$unit" --no-legend --no-pager)
-        [[ -z "$files" ]] || exit 1
+        [[ -z "$files" ]] || stop 'The existing user release unit could not be inspected.'
         existing=
     fi
     if [[ -n "$existing" && "$existing" != "$units/$unit" ]]; then
-        echo 'An existing user release unit is outside the managed path.' >&2
-        exit 1
+        stop 'An existing user release unit is outside the managed path.'
     fi
     [[ ! -L "$units/$unit" ]]
 done
 
+install_stage=compose-include
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 printf 'services:\n  compat:\n    image: scratch\n' > "$scratch/base.yaml"
 printf 'services:\n  compat:\n    image: compat-probe\n' > "$scratch/override.yaml"
 printf 'include:\n  - path: [base.yaml, override.yaml]\n' > "$scratch/top.yaml"
-[[ $(docker compose -f "$scratch/top.yaml" config --images) = compat-probe ]]
+[[ $(docker compose -f "$scratch/top.yaml" config --images 2>/dev/null) = compat-probe ]]
+install_stage=production-compose-config
 docker compose --project-name polyu-prod --project-directory "$root" --env-file "$root/polyu-prod.env" \
-    -f "$root/polyu-prod.compose.yaml" config --format json >/dev/null
+    -f "$root/polyu-prod.compose.yaml" config --format json >/dev/null 2>&1
 
-[[ ! -L "$state" && ! -L "$program" && ! -L "$units" ]]
+install_stage=release-state
+[[ ! -L "$state" && ! -L "$program" && ! -L "$units" ]] || stop 'A managed directory is a symbolic link.'
 install -d -m 0700 "$state" "$state/bundles" "$state/results" "$program"
 mkdir -p -m 0700 "$units"
 exec 9<>"$state/lock"
@@ -88,7 +127,8 @@ systemctl --user is-enabled --quiet polyu-release.timer && was_enabled=1
 systemctl --user is-active --quiet polyu-release.timer && was_active=1
 original_current=$(readlink "$program/current" || true)
 if [[ -n "$original_current" ]]; then
-    [[ ${original_current%/*} = "$program" && ${original_current##*/} =~ ^[0-9a-f]{64}$ ]]
+    [[ ${original_current%/*} = "$program" && ${original_current##*/} =~ ^[0-9a-f]{64}$ ]] ||
+        stop 'The controller pointer is outside the managed path.'
 else
     [[ ! -e "$program/current" ]]
 fi
@@ -123,7 +163,7 @@ restore() {
             /usr/bin/loginctl --no-ask-password disable-linger "$EUID" >/dev/null 2>&1 || systemd_restored=0
             [[ $(loginctl show-user "$EUID" --property=Linger --value) = no ]] || systemd_restored=0
         fi
-        printf 'failure_restored=%s\n' "$systemd_restored" >> "$receipt"
+        printf 'failed_stage=%s\nfailure_restored=%s\n' "$install_stage" "$systemd_restored" >> "$receipt"
         if (( systemd_restored == 0 )); then echo 'Deployment user timer restoration requires inspection.' >&2; fi
     fi
     rm -rf -- "$stage" "$scratch"
@@ -133,6 +173,7 @@ trap restore EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+install_stage=controller-install
 install -m 0644 "$inbox/release.py" "$inbox/probe.py" "$inbox/install.sh" "$stage/"
 version=$(/usr/bin/python3 -B "$stage/release.py" version)
 [[ "$version" =~ ^[0-9a-f]{64}$ ]]
@@ -166,10 +207,12 @@ Unit=polyu-release.service
 WantedBy=timers.target
 EOF
 if [[ "$original_linger" = no ]]; then
-    /usr/bin/loginctl --no-ask-password enable-linger "$EUID"
+    install_stage=enable-user-linger
+    /usr/bin/loginctl --no-ask-password enable-linger "$EUID" >/dev/null 2>&1
     linger_changed=1
     [[ $(loginctl show-user "$EUID" --property=Linger --value) = yes ]]
 fi
+install_stage=activate-user-timer
 units_changed=1
 mv -Tf "$program/.next-$run_id" "$program/current"
 for unit in polyu-release.service polyu-release.timer; do

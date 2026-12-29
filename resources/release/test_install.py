@@ -19,13 +19,24 @@ tool = Path(sys.argv[0]).name
 args = sys.argv[1:]
 if tool == "systemctl":
     if args == ["--version"]:
-        print("systemd 252")
+        print("systemd " + os.environ.get("SYSTEMD_VERSION", "252"))
     elif "is-enabled" in args or "is-active" in args:
         if "--user" not in args or not (root / "timer-active").exists():
             sys.exit(1)
     elif "list-unit-files" in args and "--state=enabled,enabled-runtime" in args:
+        print("dbus.socket enabled enabled")
         if os.environ.get("OTHER_UNIT"):
-            print("unrelated.service enabled enabled")
+            print("gpg-agent.socket enabled enabled")
+    elif "list-units" in args:
+        print("dbus.service loaded active running")
+        if os.environ.get("ACTIVE_UNRELATED"):
+            print("unrelated.service loaded active running")
+    elif "show" in args and any(name in args for name in ("dbus.socket", "dbus.service")):
+        if "--property=FragmentPath" in args:
+            unit = next(name for name in args if name.startswith("dbus."))
+            print(os.environ.get("BUS_FRAGMENT", "/usr/lib/systemd/user/" + unit))
+    elif "show" in args and "--property=MainPID" in args:
+        print("3" if os.environ.get("ACTIVE_UNRELATED") else "0")
     elif "restart" in args:
         if os.environ.get("RESTART_FAIL"):
             sys.exit(1)
@@ -107,6 +118,25 @@ class InstallTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual((self.root / "linger").read_text(), "no")
         self.assertFalse((self.units / "polyu-release.timer").exists())
+
+    def test_active_non_bus_unit_blocks_linger_without_revealing_its_name(self):
+        result = self.install(ACTIVE_UNRELATED="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("other-user-units", result.stderr)
+        self.assertNotIn("unrelated.service", result.stderr)
+        self.assertEqual((self.root / "linger").read_text(), "no")
+
+    def test_user_override_of_vendor_bus_is_rejected(self):
+        result = self.install(BUS_FRAGMENT="/home/user/.config/systemd/user/dbus.socket")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("other-user-units", result.stderr)
+        self.assertEqual((self.root / "linger").read_text(), "no")
+
+    def test_unknown_older_systemd_stops_at_version_gate(self):
+        result = self.install(SYSTEMD_VERSION="239")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("systemd-compatibility", result.stderr)
+        self.assertEqual((self.root / "linger").read_text(), "no")
 
     def test_denied_linger_does_not_leave_timer(self):
         result = self.install(LINGER_DENIED="1")
