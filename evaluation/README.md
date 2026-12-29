@@ -208,7 +208,8 @@ python3 -I -B evaluation/verify_offline.py
 入口使用当前 Python 解释器，从仓库根目录依次运行 `profile_assertion/` 与
 `gate_votes/` 的 pytest 测试，以及 `calibrate_judge_input.py selftest` 和
 `eval_probe_admin.py selftest`。子进程输出会原样显示；任一命令执行失败、pytest
-未运行测试，或自测汇总缺失、检查数为零、失败数非零，入口都会返回失败。
+没有通过的测试，或自测汇总缺失、检查数为零、失败数非零，入口都会返回失败。
+pytest 正常退出且有通过的测试时，允许同时存在跳过或预期失败的用例。
 
 这些确定性测试仅使用本地合成夹具，无需联网、模型、服务和凭据。线上质量与生产环境需要另行验证。
 
