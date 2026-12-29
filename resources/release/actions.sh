@@ -162,7 +162,13 @@ case "$OPERATION" in
     install)
         github_main
         upload resources/release/install.sh resources/release/release.py resources/release/probe.py
-        connect "/usr/bin/bash $inbox/install.sh $run"
+        if connect "/usr/bin/bash $inbox/install.sh $run" > "$local_tmp/monitor-install.log" 2>&1; then
+            echo 'Guarded deployment worker installed.'
+        else
+            sed -n -E 's/^(PolyUGuide monitor install failed at [a-z-]+\.).*/\1/p' "$local_tmp/monitor-install.log"
+            echo 'Guarded deployment worker installation did not complete.' >&2
+            exit 1
+        fi
         ;;
     enroll)
         github_main
