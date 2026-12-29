@@ -5,6 +5,7 @@ import os
 import re
 import secrets
 import subprocess
+import tarfile
 import sys
 import tempfile
 from pathlib import Path
@@ -166,7 +167,6 @@ def main():
         fixture_owner = controller.project
         fixture_refs = {svc: f"ghcr.io/{fixture_owner}/polyu-agent-{name}" for svc, name in release.IMAGES.items()}
         fixture_tags = {svc: f"{ref}:{'a' * 12}" for svc, ref in fixture_refs.items()}
-        fixture_digests = {svc: f"{ref}@sha256:{'a' * 64}" for svc, ref in fixture_refs.items()}
         try:
             context = root / "fixture"
             context.mkdir()
@@ -248,10 +248,31 @@ def main():
             release.write_bytes(scheduler_file, release.encode({"mode": "observer", "controller": controller.version}))
             controller.heartbeat()
             controller.observer_sample("11-3", "healthy")
+            baseline_image = controller.image(base_tag)
+            target = baseline_image["descriptor"]
+            platform = controller.running_image_descriptor(inventory["polyu-app"])
+            platform_digest = "sha256:" + "b" * 64
+            target_digest = "sha256:" + "a" * 64
+            config_digest = baseline_id
+            fixture_platform = release.BASELINE_PLATFORM
+            if target:
+                target_digest, platform_digest = target["digest"], platform["digest"]
+                archive_path = root / "baseline-image.tar"
+                controller.docker("image", "save", "--output", str(archive_path), base_tag, timeout=60)
+                with tarfile.open(archive_path) as archive:
+                    platform_manifest = json.load(archive.extractfile(platform_digest.replace("sha256:", "blobs/sha256/")))
+                    config_digest = platform_manifest["config"]["digest"]
+                    config = json.load(archive.extractfile(config_digest.replace("sha256:", "blobs/sha256/")))
+                    fixture_platform = (config["os"], config["architecture"])
+                archive_path.unlink()
+            fixture_digests = {svc: f"{ref}@{target_digest}" for svc, ref in fixture_refs.items()}
             controller.fixture_digests[baseline_id] = list(fixture_digests.values())
-            expected = {svc: {"ref": ref, "manifest": "sha256:" + "b" * 64, "config": baseline_id}
+            expected = {svc: {"ref": ref, "manifest": platform_digest, "config": config_digest}
                         for svc, ref in fixture_digests.items()}
-            controller.baseline("a" * 40, fixture_owner, "drill", "11-1", "11-2", first, expected)
+            with patch.object(release, "BASELINE_PLATFORM", fixture_platform):
+                controller.image_evidence("a" * 40, fixture_owner, expected)
+                check(controller.state()["current"] is None, "image evidence modified the active baseline")
+                controller.baseline("a" * 40, fixture_owner, "drill", "11-1", "11-2", first, expected)
             state = controller.state()
             baseline = state["current"]
             check(state["current"]["source"] == "a" * 40 and controller.scheduler() == "observer"

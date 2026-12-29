@@ -60,6 +60,37 @@ deployed_legacy() {
     ' >/dev/null
 }
 
+historical_oci() {
+    local auth setup_config
+    validate_build "$PREVIOUS"
+    deployed_legacy
+    auth="$local_tmp/history-docker"
+    mkdir "$auth"
+    setup_config=${DOCKER_CONFIG:-$HOME/.docker}
+    if [[ -x "$setup_config/cli-plugins/docker-buildx" ]]; then
+        mkdir "$auth/cli-plugins"
+        ln -s "$(cd "$setup_config/cli-plugins" && pwd -P)/docker-buildx" "$auth/cli-plugins/docker-buildx"
+    fi
+    if ! DOCKER_CONFIG="$auth" docker buildx version >/dev/null 2>&1; then
+        echo '::error::Buildx is unavailable with the isolated registry credentials.'
+        exit 1
+    fi
+    printf '%s\n' '{"auths":{"ghcr.io":{}}}' > "$auth/config.json"
+    printf '%s\n' "$GH_TOKEN" | DOCKER_CONFIG="$auth" docker login ghcr.io -u "$owner" --password-stdin >/dev/null 2>&1
+    if ! expected=$(DOCKER_CONFIG="$auth" python3 -B resources/release/history.py "$GITHUB_REPOSITORY" \
+            --run "$BUILD_RUN" --attempt "$build_attempt" --sha "$PREVIOUS" --image-identity --verify-registry 2>/dev/null); then
+        echo '::error::Historical OCI image evidence could not be independently verified.'
+        exit 1
+    fi
+    if ! jq -e 'type == "object" and length == 4 and all(.[]; type == "object" and
+        ((keys | sort) == ["config", "manifest", "ref"]) and
+        (.ref | test("^ghcr[.]io/[a-z0-9/-]+@sha256:[a-f0-9]{64}$")) and
+        all(.manifest, .config; test("^sha256:[a-f0-9]{64}$")))' <<<"$expected" >/dev/null; then
+        echo '::error::Historical OCI image evidence is malformed.'
+        exit 1
+    fi
+}
+
 public_probe() {
     local nonce=$1 expected=$2 news=$3
     [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
@@ -72,8 +103,9 @@ confirm_incident() {
     local id=$1 delivery=$2 delivery_run=${2%-*} delivery_attempt=${2#*-} job_id
     [[ "$id" =~ ^[1-9][0-9]{0,18}-[1-9][0-9]{0,5}$ && "$delivery" =~ ^[1-9][0-9]{0,18}-[1-9][0-9]{0,5}$ ]] || return 1
     gh api "repos/$GITHUB_REPOSITORY/actions/runs/$delivery_run" | jq -e '
-      .path == ".github/workflows/deploy.yml" and .head_branch == "main" and
-      (.event == "workflow_dispatch" or .event == "schedule")
+      .head_branch == "main" and
+      ((.path == ".github/workflows/deploy.yml" and .event == "workflow_dispatch") or
+       (.path == ".github/workflows/production-monitor.yml" and .event == "schedule"))
     ' >/dev/null || return 1
     job_id=$(jobs_for_attempt "$delivery_run" "$delivery_attempt" | jq -ers '
       .[].jobs[] | select(.name == "production" and .conclusion == "failure" and
@@ -188,6 +220,12 @@ case "$OPERATION" in
             exit 1
         fi
         ;;
+    image-evidence)
+        github_main
+        [[ "$PREVIOUS" =~ ^[0-9a-f]{40}$ && "$BUILD_RUN" =~ ^[1-9][0-9]{0,18}$ ]]
+        historical_oci
+        checkout_controller image-evidence "$PREVIOUS" "$owner" "$expected"
+        ;;
     enroll)
         github_main
         [[ "$PREVIOUS" =~ ^[0-9a-f]{40}$ && "$COMPATIBILITY" =~ ^[A-Za-z0-9-]{1,64}$ && "$BUILD_RUN" =~ ^[1-9][0-9]{0,18}$ ]]
@@ -200,26 +238,7 @@ case "$OPERATION" in
             before=$(connect "$timer && $program worker-check && $program inspect")
         fi
         if jq -e '.current == null' <<<"$before" >/dev/null; then
-            validate_build "$PREVIOUS"
-            deployed_legacy
-            auth="$local_tmp/history-docker"
-            mkdir "$auth"
-            setup_config=${DOCKER_CONFIG:-$HOME/.docker}
-            if [[ -x "$setup_config/cli-plugins/docker-buildx" ]]; then
-                mkdir "$auth/cli-plugins"
-                ln -s "$(cd "$setup_config/cli-plugins" && pwd -P)/docker-buildx" "$auth/cli-plugins/docker-buildx"
-            fi
-            if ! DOCKER_CONFIG="$auth" docker buildx version >/dev/null 2>&1; then
-                echo '::error::Buildx is unavailable with the isolated registry credentials.'
-                exit 1
-            fi
-            printf '%s\n' '{"auths":{"ghcr.io":{}}}' > "$auth/config.json"
-            printf '%s\n' "$GH_TOKEN" | DOCKER_CONFIG="$auth" docker login ghcr.io -u "$owner" --password-stdin >/dev/null 2>&1
-            if ! expected=$(DOCKER_CONFIG="$auth" python3 -B resources/release/history.py "$GITHUB_REPOSITORY" \
-                    --run "$BUILD_RUN" --attempt "$build_attempt" --sha "$PREVIOUS" --image-identity --verify-registry 2>/dev/null); then
-                echo '::error::Historical OCI image evidence could not be independently verified.'
-                exit 1
-            fi
+            historical_oci
             pins="--expected-digests-json '$expected'"
             workflow="$BUILD_RUN-$build_attempt"
         else

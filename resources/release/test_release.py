@@ -398,6 +398,44 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual({svc: entry["ref"] for svc, entry in expected.items()},
                          {svc: entry["ref"] for svc, entry in current["images"].items()})
 
+    def test_containerd_requires_the_exact_running_platform_manifest(self):
+        controller = self.controller
+        index, manifest, config = ("sha256:" + digit * 64 for digit in "dca")
+        expected = {svc: {"ref": f"ghcr.io/fixture/polyu-agent-{name}@{index}", "manifest": manifest, "config": config}
+                    for svc, name in release.IMAGES.items()}
+        cfg = {"services": {svc: {"image": item["ref"].split("@", 1)[0] + ":" + BASE[:12]}
+                            for svc, item in expected.items()}}
+        live = {svc: {"id": index, "container": "b" * 64} for svc in release.IMAGES}
+        image = {"id": index, "descriptor": {"digest": index, "mediaType": "application/vnd.oci.image.index.v1+json"}}
+        platform = {"digest": manifest, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "platform": {"os": "linux", "architecture": "amd64"}}
+        with patch.object(controller, "image", return_value=image), patch.object(
+                controller, "running_image_descriptor", return_value=platform) as inspect:
+            images, checks = controller.baseline_identity(BASE, "fixture", expected, cfg, live)
+            self.assertTrue(all(row["verified"] for row in checks.values()))
+            self.assertTrue(all(row["id"] == index for row in images.values()))
+            for invalid in (None, {**platform, "digest": index}, {**platform, "platform": {"os": "linux", "architecture": "arm64"}}):
+                with self.subTest(descriptor=invalid):
+                    inspect.return_value = invalid
+                    _, checks = controller.baseline_identity(BASE, "fixture", expected, cfg, live)
+                    self.assertTrue(all(not row["verified"] for row in checks.values()))
+            inspect.return_value = platform
+            live["polyu-es"]["id"] = "sha256:" + "e" * 64
+            self.assertFalse(controller.baseline_identity(BASE, "fixture", expected, cfg, live)[1]["polyu-es"]["verified"])
+            live["polyu-es"]["id"] = index
+            image["descriptor"]["digest"] = manifest
+            self.assertFalse(controller.baseline_identity(BASE, "fixture", expected, cfg, live)[1]["polyu-es"]["verified"])
+
+    def test_running_manifest_is_tied_to_the_immutable_container_and_image_ids(self):
+        controller = self.controller
+        runtime = {"container": "a" * 64, "id": "sha256:" + "b" * 64}
+        changed = {"Id": runtime["container"], "Image": "sha256:" + "c" * 64,
+                   "ImageManifestDescriptor": {"digest": "sha256:" + "d" * 64}}
+        with patch.object(controller, "docker", return_value=json.dumps(changed)) as docker:
+            with self.assertRaisesRegex(ReleaseError, "running-image-identity-changed"):
+                controller.running_image_descriptor(runtime)
+            docker.assert_called_once_with("container", "inspect", "--format", "{{json .}}", runtime["container"])
+
     def test_timer_gap_resets_the_observation_even_with_a_recent_actions_probe(self):
         c = self.controller
         c.queue()

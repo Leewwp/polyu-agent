@@ -1,0 +1,45 @@
+name: production-monitor
+run-name: production monitor ${{ github.sha }}
+
+on:
+  schedule:
+    - cron: '8,23,38,53 * * * *'
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  production:
+    if: github.event_name == 'schedule' && github.ref == 'refs/heads/main' && vars.POLYU_GUARDED_MONITOR == 'enabled'
+    concurrency: deploy-production
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: production
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Run release command
+        id: guard
+        env:
+          OPERATION: monitor
+          MONITOR_ENABLED: ${{ vars.POLYU_GUARDED_MONITOR }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_HOST_FINGERPRINT: ${{ secrets.DEPLOY_HOST_FINGERPRINT }}
+          DEPLOY_HOST_PUBLIC_KEYS: ${{ secrets.DEPLOY_HOST_PUBLIC_KEYS }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash resources/release/actions.sh
+      - name: Emit guarded release incident
+        if: ${{ !cancelled() && steps.guard.outputs.incident != '' }}
+        env:
+          INCIDENT: ${{ steps.guard.outputs.incident }}
+          SYNTHETIC: ${{ steps.guard.outputs.synthetic }}
+        run: |
+          [[ "$INCIDENT" =~ ^[1-9][0-9]{0,18}-[1-9][0-9]{0,5}$ && "$SYNTHETIC" =~ ^(true|false)$ ]]
+          printf 'PolyUGuide incident receipt %s\n' "$INCIDENT"
+          printf 'PolyUGuide incident kind %s %s\n' "$INCIDENT" "$SYNTHETIC"
+          echo "::error::PolyUGuide guarded release incident $INCIDENT. See the job summary and host release state."
+          exit 1
