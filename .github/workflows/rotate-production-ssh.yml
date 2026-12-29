@@ -1,4 +1,5 @@
 name: Rotate production SSH key
+run-name: Rotate production SSH key (${{ inputs.operation }})
 
 on:
   workflow_dispatch:
@@ -39,6 +40,7 @@ jobs:
       - name: Pin the production host key
         env:
           DEPLOY_HOST_FINGERPRINT: ${{ secrets.DEPLOY_HOST_FINGERPRINT }}
+          DEPLOY_HOST_PUBLIC_KEYS: ${{ secrets.DEPLOY_HOST_PUBLIC_KEYS }}
         run: |
           set -u
           umask 077
@@ -51,19 +53,20 @@ jobs:
             echo "Production SSH settings are missing or invalid." >&2
             exit 1
           fi
-          if ! ssh-keyscan -T 10 -t ed25519,ecdsa,rsa "$DEPLOY_HOST" >"$rotation_files/scanned" 2>/dev/null; then
-            echo "The production SSH host did not respond to the host key check." >&2
-            exit 1
-          fi
+          public_key_pattern='^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)) [a-zA-Z0-9+/]+={0,2}$'
           while IFS= read -r entry; do
-            fingerprint=$(printf '%s\n' "$entry" | ssh-keygen -lf - 2>/dev/null | awk '{ print $2 }')
+            if [[ ! "$entry" =~ $public_key_pattern ]] ||
+               ! fingerprint=$(printf '%s\n' "$entry" | ssh-keygen -E sha256 -lf - 2>/dev/null | awk '{ print $2 }'); then
+              echo "The trusted production SSH public key list is missing or invalid." >&2
+              exit 1
+            fi
             if [[ "$fingerprint" == "$DEPLOY_HOST_FINGERPRINT" ]]; then
-              printf '%s\n' "$entry" >"$rotation_files/known_hosts"
+              printf 'polyu-production %s\n' "$entry" >"$rotation_files/known_hosts"
               break
             fi
-          done <"$rotation_files/scanned"
+          done <<<"$DEPLOY_HOST_PUBLIC_KEYS"
           if [[ ! -s "$rotation_files/known_hosts" ]]; then
-            echo "The production SSH host key did not match its pinned fingerprint." >&2
+            echo "No trusted production SSH public key matched the pinned fingerprint." >&2
             exit 1
           fi
 
@@ -77,6 +80,7 @@ jobs:
               IdentityFile "$rotation_files/identity"
               PubkeyAuthentication yes
               PreferredAuthentications publickey
+              HostKeyAlias polyu-production
               UserKnownHostsFile "$rotation_files/known_hosts"
               GlobalKnownHostsFile /dev/null
               StrictHostKeyChecking yes
@@ -162,8 +166,71 @@ jobs:
             echo "The new identity does not match the public key prepared for installation." >&2
             exit 1
           fi
-          if ! ssh -F "$rotation_files/ssh_config" production             'test -d /opt/polyu && test -w /opt/polyu && command -v tar >/dev/null && docker version --format "{{.Server.Version}}" >/dev/null'             >/dev/null 2>&1; then
+          if ! preflight=$(ssh -F "$rotation_files/ssh_config" production 'bash -s' 2>/dev/null <<'REMOTE'
+          set -u
+          deployment_dir=/opt/polyu
+          compose_file="$deployment_dir/polyu-prod.compose.yaml"
+          env_file="$deployment_dir/polyu-prod.env"
+          user_id=$(id -u)
+          export XDG_RUNTIME_DIR="/run/user/$user_id"
+
+          probe() {
+            if "$@" >/dev/null 2>&1; then
+              printf 'yes '
+            else
+              printf 'no '
+            fi
+          }
+          directory_access() {
+            [[ -d "$deployment_dir" && -w "$deployment_dir" && -x "$deployment_dir" ]]
+          }
+          deploy_files_access() {
+            [[ -r "$compose_file" && -w "$compose_file" && -r "$env_file" && -w "$env_file" &&
+               -r "$deployment_dir/schema_pg.sql" && -r "$deployment_dir/init_data_pg.sql" ]]
+          }
+          deployment_tools() {
+            command -v python3 && command -v curl && command -v flock && test -x /usr/bin/bash
+          }
+          env_is_private() {
+            [[ "$(stat -c '%a' "$env_file")" == 600 ]]
+          }
+          linger_enabled() {
+            [[ "$(loginctl show-user "$user_id" -p Linger --value)" == yes ]]
+          }
+          system_timer_present() {
+            systemctl is-active --quiet polyu-release.timer || systemctl is-enabled --quiet polyu-release.timer
+          }
+
+          probe directory_access
+          probe command -v tar
+          probe docker version --format '{{.Server.Version}}'
+          probe docker compose version
+          probe docker compose --project-name polyu-prod --project-directory "$deployment_dir" \
+            --env-file "$env_file" -f "$compose_file" config --format json
+          probe deploy_files_access
+          probe env_is_private
+          probe deployment_tools
+          probe test "$user_id" != 0
+          probe systemctl --user show-environment
+          probe linger_enabled
+          probe system_timer_present
+          REMOTE
+          ); then
             echo "The new identity did not pass the production SSH check." >&2
+            exit 1
+          fi
+          checks=(deployment_directory tar docker compose compose_config deployment_files private_env deployment_tools
+            non_root user_systemd linger system_timer)
+          if [[ ! "$preflight" =~ ^(yes\ |no\ ){12}$ ]]; then
+            echo "The production preflight did not return the expected status format." >&2
+            exit 1
+          fi
+          read -r -a status <<<"$preflight"
+          for index in "${!checks[@]}"; do
+            printf '%s=%s\n' "${checks[index]}" "${status[index]}"
+          done
+          if [[ "${status[0]} ${status[1]} ${status[2]}" != "yes yes yes" ]]; then
+            echo "The new identity authenticated but could not access basic deployment tooling." >&2
             exit 1
           fi
           echo "The new identity authenticated and passed the read-only production check."
