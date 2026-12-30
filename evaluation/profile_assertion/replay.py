@@ -73,10 +73,17 @@ def run_replay(dump_path: str, sql_agg_path: str, out_path: Optional[str] = None
     parsed_blocks_list = []
     msg_status_dist = collections.Counter()
     with open(dump_path, encoding="utf-8") as fh:
-        for line in fh:
+        for line_number, line in enumerate(fh, start=1):
             if not line.strip():
                 continue
-            row = json.loads(line)
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                parse_errors.append(f"第 {line_number} 行：非法 JSON")
+                continue
+            if not isinstance(row, dict):
+                parse_errors.append(f"第 {line_number} 行：JSON 顶层必须是对象")
+                continue
             rows += 1
             msg_status_dist[row.get("message_status")] += 1
             try:

@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 
 import pytest
 
@@ -46,6 +48,43 @@ def case(tmp_path):
     write_jsonl(dump, DUMP_ROWS)
     agg.write_text(json.dumps(SQL_AGG), encoding="utf-8")
     return dump, agg, out
+
+
+@pytest.mark.parametrize(
+    ("bad_line", "diagnostic", "expected_exit_code"),
+    [
+        pytest.param('{"synthetic_malformed":', "第 3 行：非法 JSON", 1, id="invalid-json"),
+        pytest.param('["synthetic_array"]', "第 3 行：JSON 顶层必须是对象", 1, id="array"),
+        pytest.param("null", "第 3 行：JSON 顶层必须是对象", 1, id="null"),
+        pytest.param(None, None, 0, id="valid"),
+    ],
+)
+def test_cli_reports_malformed_rows(case, bad_line, diagnostic, expected_exit_code):
+    """验证物理行号、后续行聚合和 CLI 报告。"""
+    dump, agg, out = case
+    if bad_line is not None:
+        valid_rows = dump.read_text(encoding="utf-8")
+        dump.write_text(f"\n \t\n{bad_line}\n{valid_rows}", encoding="utf-8")
+
+    completed = subprocess.run(
+        [sys.executable, replay.__file__, "--dump", str(dump), "--sql-agg", str(agg),
+         "--out", str(out)],
+        capture_output=True,
+        encoding="utf-8",
+    )
+
+    assert completed.returncode == expected_exit_code
+    expected_errors = int(diagnostic is not None)
+    assert f"rows=3 parse_errors={expected_errors} mismatches=0 " in completed.stdout
+    report = out.read_text(encoding="utf-8")
+    assert f"- 解析异常：{expected_errors}" in report
+    assert "- 对照结论：一致。" in report
+    if diagnostic is not None:
+        assert report.count(diagnostic) == 1
+    for output in (report, completed.stdout, completed.stderr):
+        assert "Traceback" not in output
+        if bad_line is not None:
+            assert bad_line not in output
 
 
 class TestReplay:
