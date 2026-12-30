@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 
 import pytest
 
@@ -46,6 +48,62 @@ def case(tmp_path):
     write_jsonl(dump, DUMP_ROWS)
     agg.write_text(json.dumps(SQL_AGG), encoding="utf-8")
     return dump, agg, out
+
+
+@pytest.mark.parametrize(
+    ("bad_line", "diagnostic", "expected_exit_code"),
+    [
+        pytest.param('{"synthetic_malformed":', "第 3 行：非法 JSON", 1, id="invalid-json"),
+        pytest.param(b'{"extra":"synthetic_utf8_\xff"}', "第 3 行：非法 JSON", 1,
+                     id="invalid-utf8"),
+        pytest.param('["synthetic_array"]', "第 3 行：JSON 顶层必须是对象", 1, id="array"),
+        pytest.param("null", "第 3 行：JSON 顶层必须是对象", 1, id="null"),
+        pytest.param(
+            "9" * 4301,
+            "第 3 行：非法 JSON" if hasattr(sys, "set_int_max_str_digits")
+            else "第 3 行：JSON 顶层必须是对象",
+            1,
+            id="large-integer",
+        ),
+        pytest.param("[" * 10000 + "0" + "]" * 10000, "第 3 行：非法 JSON", 1,
+                     id="deep-array"),
+        pytest.param('{"extra": NaN}', "第 3 行：非法 JSON", 1, id="nan"),
+        pytest.param('{"extra": Infinity}', "第 3 行：非法 JSON", 1, id="infinity"),
+        pytest.param('{"extra": -Infinity}', "第 3 行：非法 JSON", 1,
+                     id="negative-infinity"),
+        pytest.param(None, None, 0, id="valid"),
+    ],
+)
+def test_cli_reports_malformed_rows(case, bad_line, diagnostic, expected_exit_code, monkeypatch):
+    """验证物理行号、后续行聚合和 CLI 报告。"""
+    monkeypatch.setenv("PYTHONINTMAXSTRDIGITS", "4300")
+    dump, agg, out = case
+    if bad_line is not None:
+        if isinstance(bad_line, str):
+            bad_line = bad_line.encode("utf-8")
+        valid_rows = dump.read_bytes()
+        dump.write_bytes(b"\n \t\n" + bad_line + b"\n" + valid_rows)
+
+    completed = subprocess.run(
+        [sys.executable, replay.__file__, "--dump", str(dump), "--sql-agg", str(agg),
+         "--out", str(out)],
+        capture_output=True,
+        encoding="utf-8",
+    )
+
+    assert completed.returncode == expected_exit_code
+    expected_errors = int(diagnostic is not None)
+    assert f"rows=3 parse_errors={expected_errors} mismatches=0 " in completed.stdout
+    report = out.read_text(encoding="utf-8")
+    assert f"- 解析异常：{expected_errors}" in report
+    assert "- 对照结论：一致。" in report
+    if diagnostic is not None:
+        assert report.count(diagnostic) == 1
+    for output in (report, completed.stdout, completed.stderr):
+        assert "Traceback" not in output
+        if bad_line is not None:
+            assert bad_line not in output.encode("utf-8")
+        assert "synthetic_utf8_" not in output
 
 
 class TestReplay:

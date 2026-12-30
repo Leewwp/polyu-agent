@@ -67,16 +67,30 @@ def _aggregate(parsed_blocks_list):
         {"per_name": dict(cmp_name)}
 
 
+def _reject_json_constant(constant: str) -> None:
+    """拒绝解码器默认接受的非 JSON 数值常量。"""
+    raise ValueError("非法 JSON 数值常量")
+
+
 def run_replay(dump_path: str, sql_agg_path: str, out_path: Optional[str] = None) -> dict:
     rows = 0
     parse_errors: List[str] = []
     parsed_blocks_list = []
     msg_status_dist = collections.Counter()
-    with open(dump_path, encoding="utf-8") as fh:
-        for line in fh:
+    with open(dump_path, encoding="utf-8", errors="surrogateescape") as fh:
+        for line_number, line in enumerate(fh, start=1):
             if not line.strip():
                 continue
-            row = json.loads(line)
+            try:
+                # 逐行校验 UTF-8，避免读取缓冲区中的坏字节中断整份回放。
+                line.encode("utf-8")
+                row = json.loads(line, parse_constant=_reject_json_constant)
+            except (ValueError, RecursionError):
+                parse_errors.append(f"第 {line_number} 行：非法 JSON")
+                continue
+            if not isinstance(row, dict):
+                parse_errors.append(f"第 {line_number} 行：JSON 顶层必须是对象")
+                continue
             rows += 1
             msg_status_dist[row.get("message_status")] += 1
             try:
