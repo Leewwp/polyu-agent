@@ -56,11 +56,25 @@ def case(tmp_path):
         pytest.param('{"synthetic_malformed":', "第 3 行：非法 JSON", 1, id="invalid-json"),
         pytest.param('["synthetic_array"]', "第 3 行：JSON 顶层必须是对象", 1, id="array"),
         pytest.param("null", "第 3 行：JSON 顶层必须是对象", 1, id="null"),
+        pytest.param(
+            "9" * 4301,
+            "第 3 行：非法 JSON" if hasattr(sys, "set_int_max_str_digits")
+            else "第 3 行：JSON 顶层必须是对象",
+            1,
+            id="large-integer",
+        ),
+        pytest.param("[" * 10000 + "0" + "]" * 10000, "第 3 行：非法 JSON", 1,
+                     id="deep-array"),
+        pytest.param('{"extra": NaN}', "第 3 行：非法 JSON", 1, id="nan"),
+        pytest.param('{"extra": Infinity}', "第 3 行：非法 JSON", 1, id="infinity"),
+        pytest.param('{"extra": -Infinity}', "第 3 行：非法 JSON", 1,
+                     id="negative-infinity"),
         pytest.param(None, None, 0, id="valid"),
     ],
 )
-def test_cli_reports_malformed_rows(case, bad_line, diagnostic, expected_exit_code):
+def test_cli_reports_malformed_rows(case, bad_line, diagnostic, expected_exit_code, monkeypatch):
     """验证物理行号、后续行聚合和 CLI 报告。"""
+    monkeypatch.setenv("PYTHONINTMAXSTRDIGITS", "4300")
     dump, agg, out = case
     if bad_line is not None:
         valid_rows = dump.read_text(encoding="utf-8")
