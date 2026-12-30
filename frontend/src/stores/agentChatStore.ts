@@ -36,6 +36,8 @@ import {
   toHms
 } from "@/lib/agentTimeline";
 
+type ExampleDraft = { text: string };
+
 interface AgentChatState {
   sessions: AgentSession[];
   currentViewKey: string;
@@ -56,7 +58,7 @@ interface AgentChatState {
   sessionsError: string | null;
   inputFocusKey: number;
   // 欢迎页示例问题点击后预填输入框 key 保证同文重复点击也能触发
-  draft: { text: string; key: number } | null;
+  draft: ExampleDraft | null;
   isStreaming: boolean;
   isCreatingNew: boolean;
   streamTaskId: string | null;
@@ -86,6 +88,7 @@ interface AgentChatState {
   startNewChat: () => void;
   updateSessionTitle: (sessionId: string, title: string) => void;
   setDraft: (text: string) => void;
+  consumeDraft: (draft: ExampleDraft, sessionId?: string) => boolean;
   setComposerDraft: (value: string, sessionId?: string) => void;
   toggleBlockOpen: (messageId: string, blockId: number) => void;
   sendMessage: (question: string) => Promise<void>;
@@ -830,7 +833,13 @@ export const useAgentChatStore = create<AgentChatState>((set, get) => {
       }));
     },
     setDraft: (text) => {
-      set({ draft: { text, key: Date.now() } });
+      set({ draft: { text } });
+    },
+    consumeDraft: (draft, sessionId) => {
+      const { currentViewKey, draft: pending } = get();
+      if (pending !== draft || (sessionId && sessionId !== currentViewKey)) return false;
+      bindView(() => currentViewKey).set({ composerDraft: draft.text, draft: null });
+      return true;
     },
     setComposerDraft: (value, sessionId) => {
       bindView(() => sessionId ?? get().currentViewKey).set({ composerDraft: value });

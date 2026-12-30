@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { StrictMode, type ReactNode } from "react";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -28,7 +28,7 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-function renderRoute(entry: string) {
+function renderRoute(entry: string, strict = false) {
   function ChatRoute() {
     const location = useLocation();
     return (
@@ -40,7 +40,7 @@ function renderRoute(entry: string) {
       </>
     );
   }
-  render(
+  const router = (
     <MemoryRouter initialEntries={[entry]}>
       <FeedLangProvider>
         <Routes>
@@ -50,6 +50,7 @@ function renderRoute(entry: string) {
       </FeedLangProvider>
     </MemoryRouter>
   );
+  render(strict ? <StrictMode>{router}</StrictMode> : router);
 }
 
 function installTransport(
@@ -184,17 +185,31 @@ describe("Agent chat route send ownership", () => {
     assertSent(fetch, "B");
   });
 
-  it("moves unsent text to the new conversation when a server meta event changes the URL", async () => {
+  it.each([
+    { source: "typed question", fromExample: false },
+    { source: "welcome example in StrictMode", fromExample: true }
+  ])("keeps the follow-up draft when meta changes the URL after a $source", async ({ fromExample }) => {
     const { fetch } = installTransport(async () => ({ code: "0", data: sessions }));
     const stream = new TransformStream<Uint8Array, Uint8Array>();
     const writer = stream.writable.getWriter();
     fetch.mockResolvedValueOnce(new Response(stream.readable, {
       headers: { "content-type": "text/event-stream" }
     }));
-    await act(async () => renderRoute("/chat"));
-    compose(question);
+    await act(async () => renderRoute("/chat", fromExample));
+    if (fromExample) {
+      act(() => useAgentChatStore.getState().setDraft(question));
+      expect(composerInput().value).toBe(question);
+      expect(document.activeElement).toBe(composerInput());
+
+      compose("不发送的编辑");
+      act(() => useAgentChatStore.getState().setDraft(question));
+      expect(composerInput().value).toBe(question);
+    } else {
+      compose(question);
+    }
     await submit();
     assertSent(fetch);
+    expect(composerInput().value).toBe("");
 
     const followup = "图书馆周末也开放吗？";
     compose(followup);

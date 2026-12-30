@@ -24,6 +24,7 @@ export function AgentChatInput({
   const {
     sendMessage,
     setComposerDraft,
+    consumeDraft,
     composerDraft,
     conversationStates,
     currentViewKey,
@@ -64,10 +65,10 @@ export function AgentChatInput({
 
   // 空态示例问题：预填并聚焦 不直接发送
   React.useEffect(() => {
-    if (!sessionReady || !draft) return;
-    setComposerDraft(draft.text, sessionId);
-    focusInput();
-  }, [draft, focusInput, sessionId, sessionReady, setComposerDraft]);
+    if (sessionReady && draft && consumeDraft(draft, sessionId)) {
+      focusInput();
+    }
+  }, [consumeDraft, draft, focusInput, sessionId, sessionReady]);
 
   const submit = async () => {
     if (!value.trim() || !sessionReady || loadingHistory || isStreaming || awaiting) return;
