@@ -7,10 +7,15 @@ import { useIsMobile } from "@/hooks/useIsMobile";
 import { awaitingConfirm, useAgentChatStore } from "@/stores/agentChatStore";
 
 // 无深度思考开关：Agent 自主规划是否思考
-export function AgentChatInput() {
+export function AgentChatInput({
+  sessionId,
+  sessionReady = true
+}: {
+  sessionId?: string;
+  sessionReady?: boolean;
+}) {
   const { lang } = useOptionalFeedLang();
   const zh = lang === "zh";
-  const [value, setValue] = React.useState("");
   const isComposingRef = React.useRef(false);
   const textareaRef = React.useRef<HTMLTextAreaElement | null>(null);
   // #136：增高封顶双档——mobile 约 120 / desktop 160；断点切换时 isMobile 翻转
@@ -18,15 +23,25 @@ export function AgentChatInput() {
   const isMobile = useIsMobile();
   const {
     sendMessage,
+    setComposerDraft,
+    consumeDraft,
+    composerDraft,
+    conversationStates,
+    currentViewKey,
     isStreaming,
+    isLoading,
     cancelRequested,
     cancelGeneration,
     inputFocusKey,
     draft,
     messages
   } = useAgentChatStore();
+  const value = sessionId && sessionId !== currentViewKey
+    ? conversationStates[sessionId]?.composerDraft ?? ""
+    : composerDraft;
   // 挂起在写操作确认上时输入条让位：这会儿只有卡片上那两枚钮是有效的下一步
   const awaiting = awaitingConfirm(messages);
+  const loadingHistory = isLoading && messages.length === 0;
 
   const focusInput = React.useCallback(() => {
     textareaRef.current?.focus({ preventScroll: true });
@@ -50,15 +65,15 @@ export function AgentChatInput() {
 
   // 空态示例问题：预填并聚焦 不直接发送
   React.useEffect(() => {
-    if (!draft) return;
-    setValue(draft.text);
-    focusInput();
-  }, [draft, focusInput]);
+    if (sessionReady && draft && consumeDraft(draft, sessionId)) {
+      focusInput();
+    }
+  }, [consumeDraft, draft, focusInput, sessionId, sessionReady]);
 
   const submit = async () => {
-    if (!value.trim() || isStreaming || awaiting) return;
+    if (!value.trim() || !sessionReady || loadingHistory || isStreaming || awaiting) return;
     const next = value;
-    setValue("");
+    setComposerDraft("", sessionId);
     focusInput();
     await sendMessage(next);
     focusInput();
@@ -83,7 +98,7 @@ export function AgentChatInput() {
                 ? "给 PolyUGuide 发送消息"
                 : "Message PolyUGuide"
           }
-          onChange={(event) => setValue(event.target.value)}
+          onChange={(event) => setComposerDraft(event.target.value, sessionId)}
           onCompositionStart={() => {
             isComposingRef.current = true;
           }}
@@ -104,7 +119,7 @@ export function AgentChatInput() {
         />
         {/* 两态共用一枚圆钮：图标换 位置与尺寸不动 换态时框内不跳
             字换成图形后标签只剩无障碍名 title 顺带把上一轮删掉的键位提示接回来（只在悬停时占位） */}
-        {isStreaming ? (
+        {sessionReady && isStreaming ? (
           <button
             type="button"
             className="agent-composer-btn"
@@ -136,7 +151,8 @@ export function AgentChatInput() {
             aria-label={zh ? "发送" : "Send"}
             title={zh ? "发送（Enter）" : "Send (Enter)"}
             onClick={() => void submit()}
-            disabled={value.trim() === "" || awaiting}
+            aria-busy={loadingHistory}
+            disabled={!sessionReady || loadingHistory || value.trim() === "" || awaiting}
           >
             <ArrowUp className="h-4 w-4" strokeWidth={2.5} />
           </button>
@@ -144,9 +160,13 @@ export function AgentChatInput() {
       </div>
       {/* 免责一行在框外：框里不摆第二行是因为没有真控件 这句有真职责 */}
       <p className="agent-composer-note" aria-live="polite">
-        {cancelRequested
+        {!sessionReady
+          ? zh ? "请等待会话确认后再发送" : "Wait for the conversation to be verified before sending"
+          : cancelRequested
           ? zh ? "正在停止并保存已生成内容…" : "Stopping and saving generated content…"
-          : zh ? "内容由 AI 生成，请仔细甄别" : "AI-generated — verify important details"}
+          : loadingHistory
+            ? zh ? "正在加载会话历史…" : "Loading conversation history…"
+            : zh ? "内容由 AI 生成，请仔细甄别" : "AI-generated — verify important details"}
       </p>
     </div>
   );

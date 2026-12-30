@@ -48,6 +48,7 @@ export function AgentChatPage() {
   // 旧内容清零（N6）：仅当消息归属与 URL 会话一致（或无深链）才渲染消息列——
   // 归属确认前与切换加载期间，上一会话正文不可见
   const sessionMatched = !sessionId || messagesSessionId === sessionId;
+  const sessionReady = !sessionId || (phase === "target" && sessionMatched);
 
   React.useEffect(() => {
     let active = true;
@@ -81,24 +82,14 @@ export function AgentChatPage() {
     startNewChat();
   }, [phase, sessionsReady, isCreatingNew, currentSessionId, startNewChat]);
 
-  // 新会话在 meta 事件产生 conversationId 后同步 URL。
-  // 修复（2026-09-14）：原实现拿渲染闭包里的 currentSessionId 与 URL 互比，
-  // 而 loadMessages 开头会同步写 store 的 currentSessionId——切会话时本效应执行仍持
-  // 落后一步的旧值，把 URL replace 回上一个会话，两效应 A⇄B 无限互搏（单次点击实测
-  // 触发 2.3 万条 messages 请求直至浏览器 ERR_INSUFFICIENT_RESOURCES，表现为切换卡死）。
-  // 改读实时 store 值后两效应一次收敛，不再回弹。
-  // #140：S4（列表确认不含目标）不回跳——坏深链保持原 URL 由错误卡接手。
+  // 新会话收到 meta 后同步 URL。已指定的目标留给深链检查，旧视图不能改写它。
   React.useEffect(() => {
-    // S4 坏深链不回跳：保持原 URL 由错误卡接手；URL 同步只认实时 store 值
-    // （上游 1a012e8e 的闭包值分支被本修法覆盖——闭包落后一步会致 A⇄B 乒乓风暴，见 W30 判例）
-    if (phase === "not-found") {
-      return;
-    }
+    if (phase !== "no-target") return;
     const liveSessionId = useAgentChatStore.getState().currentSessionId;
-    if (liveSessionId && liveSessionId !== sessionId) {
+    if (liveSessionId) {
       navigate(`/chat/${liveSessionId}`, { replace: true });
     }
-  }, [phase, currentSessionId, sessionId, navigate]);
+  }, [phase, currentSessionId, navigate]);
 
   // 换壳：外层 AgentLayout → FeedShell（fluid 聊天档）——RAGENT 品牌/nageoffer
   // GitHub 星钮随 AgentHeader 不再渲染；.agent-app 域加 agent-embedded（高度交给壳，
@@ -147,7 +138,7 @@ export function AgentChatPage() {
             ) : (
               <div className="agent-stream h-full" />
             )}
-            <AgentChatInput />
+            <AgentChatInput sessionId={sessionId} sessionReady={sessionReady} />
           </div>
         )}
       </div>
