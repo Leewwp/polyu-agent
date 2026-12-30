@@ -38,6 +38,14 @@ function parseData(raw: string): unknown {
   }
 }
 
+function hasPersistedMessageIdFormat(id: unknown): boolean {
+  if (typeof id !== "string" || !/^[1-9][0-9]{0,18}$/.test(id)) return false;
+
+  // 服务端将 Snowflake 的正 long 转成字符串。用等长字符串比较，保留完整精度。
+  const maxId = "9223372036854775807";
+  return id.length < maxId.length || id <= maxId;
+}
+
 async function readSseStream(
   response: Response,
   handlers: AgentStreamHandlers,
@@ -53,12 +61,15 @@ async function readSseStream(
   let eventName = "message";
   let dataLines: string[] = [];
   let terminated = false;
+  let persistedFinish = false;
 
-  const dispatchEvent = () => {
+  const dispatchEvent = (completeFrame: boolean) => {
     if (dataLines.length === 0) {
       eventName = "message";
       return;
     }
+    // finish 与 done 连续发送；后续有数据的事件会让这次提早收尾失去依据。
+    persistedFinish = false;
     const raw = dataLines.join("\n");
     const payload = parseData(raw);
     handlers.onEvent?.(eventName, payload);
@@ -85,9 +96,16 @@ async function readSseStream(
       case "confirm":
         handlers.onConfirm?.(payload as AgentConfirmPayload);
         break;
-      case "finish":
-        handlers.onFinish?.(payload as AgentCompletionPayload);
+      case "finish": {
+        const completion = payload as AgentCompletionPayload;
+        handlers.onFinish?.(completion);
+        // 服务端先落库再发 finish。只有完整帧明确携带正常状态和持久化 ID 才能确认回答已完成。
+        persistedFinish =
+          completeFrame &&
+          completion?.messageStatus === "NORMAL" &&
+          hasPersistedMessageIdFormat(completion.messageId);
         break;
+      }
       case "done":
         terminated = true;
         handlers.onDone?.();
@@ -112,9 +130,16 @@ async function readSseStream(
       reader.cancel();
       break;
     }
-    const { value, done } = await reader.read();
+    let result: ReadableStreamReadResult<Uint8Array>;
+    try {
+      result = await reader.read();
+    } catch (error) {
+      if (!terminated && persistedFinish) break;
+      throw error;
+    }
+    const { value, done } = result;
     if (done) {
-      dispatchEvent();
+      dispatchEvent(false);
       break;
     }
     buffer += decoder.decode(value, { stream: true });
@@ -122,7 +147,7 @@ async function readSseStream(
     buffer = lines.pop() ?? "";
     for (const line of lines) {
       if (!line) {
-        dispatchEvent();
+        dispatchEvent(true);
         continue;
       }
       if (line.startsWith(":")) {
@@ -138,10 +163,9 @@ async function readSseStream(
     }
   }
 
-  // 后端每条出口都以 done 封尾 没收到它就是连接被掐断
-  // 当成功静默收场 这一轮会永远停在「等待响应」
-  // 主动取消由上层自己收尾 不算异常
-  if (!terminated && !signal?.aborted) {
+  // done 封尾；若连接提前关闭，已经确认落库的正常答复仍算完成。
+  // 主动取消由上层收尾。
+  if (!terminated && !persistedFinish && !signal?.aborted) {
     throw new Error("连接已中断，本轮回答未完成");
   }
 }
