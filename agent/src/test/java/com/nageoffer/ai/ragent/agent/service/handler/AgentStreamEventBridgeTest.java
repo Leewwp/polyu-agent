@@ -22,6 +22,7 @@ import com.nageoffer.ai.ragent.agent.dto.AgentBlockSource;
 import com.nageoffer.ai.ragent.agent.dto.AgentCompletionPayload;
 import com.nageoffer.ai.ragent.agent.dto.AgentConfirmPayload;
 import com.nageoffer.ai.ragent.agent.dto.AgentConfirmField;
+import com.nageoffer.ai.ragent.agent.dto.AgentHintPayload;
 import com.nageoffer.ai.ragent.agent.dto.AgentMessageDelta;
 import com.nageoffer.ai.ragent.agent.dto.AgentTextBlockSeal;
 import com.nageoffer.ai.ragent.agent.dto.AgentToolProgress;
@@ -54,6 +55,8 @@ import io.modelcontextprotocol.spec.McpSchema.JsonSchema;
 import io.modelcontextprotocol.spec.McpSchema.Tool;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 
@@ -84,6 +87,7 @@ class AgentStreamEventBridgeTest {
     private static final String TASK_ID = "t-9001";
     private static final String CONVERSATION_ID = "c-2002";
     private static final String USER_ID = "u-1001";
+    private static final String TITLE = "会话标题";
     /** 模型侧 replyId */
     private static final String REASON_ID = "r-1";
     /** 执行侧 replyId */
@@ -119,6 +123,115 @@ class AgentStreamEventBridgeTest {
 
         verify(taskManager).unregister(TASK_ID);
         verify(sender).complete();
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "zh | 这条回答可能不会出现在历史记录中。如需保留，请在刷新前保存正文。",
+            "en | This answer may not appear in your chat history. To keep it, save the text before refreshing."
+    })
+    void shouldWarnWhenVisibleAnswerHasNoSavedMessageId(String language, String notice) {
+        bridge = newBridge(emptyCatalog(), language);
+        when(conversationService.addAssistantMessage(any(), any(), any(), any(), any(), any(), any(), any()))
+                .thenThrow(new IllegalStateException("synthetic insert exception"));
+
+        bridge.onEvent(new TextBlockDeltaEvent(REASON_ID, "answer-1", "Example answer"));
+        bridge.onComplete();
+        bridge.onComplete();
+
+        InOrder order = inOrder(conversationService, sender);
+        order.verify(sender).sendEvent("message", new AgentMessageDelta("answer", "Example answer"));
+        order.verify(conversationService).addAssistantMessage(
+                any(), any(), eq("Example answer"), any(), any(), any(), any(), any());
+        order.verify(sender).sendEvent("hint", new AgentHintPayload("AGENT_HINT", notice));
+        order.verify(sender).sendEvent("finish", new AgentCompletionPayload(null, TITLE, "NORMAL", 0L));
+        order.verify(sender).sendEvent("done", "[DONE]");
+        order.verify(sender).complete();
+        verify(sender, times(1)).sendEvent(eq("hint"), any());
+        verify(sender, times(1)).sendEvent(eq("finish"), any());
+        verify(sender, times(1)).sendEvent(eq("done"), any());
+    }
+
+    @Test
+    void shouldWarnWhenFallbackAnswerHasNoSavedMessageId() {
+        bridge.onEvent(new AgentResultEvent(Msg.builder()
+                .role(MsgRole.ASSISTANT)
+                .textContent("Example fallback answer")
+                .build()));
+        bridge.onComplete();
+
+        InOrder order = inOrder(sender);
+        order.verify(sender).sendEvent("message", new AgentMessageDelta("answer", "Example fallback answer"));
+        order.verify(sender).sendEvent(eq("hint"), any(AgentHintPayload.class));
+        order.verify(sender).sendEvent(eq("finish"), any(AgentCompletionPayload.class));
+    }
+
+    @Test
+    void shouldNotWarnWhenSavedAnswerReportsFailedTool() {
+        when(conversationService.addAssistantMessage(any(), any(), any(), any(), any(), any(), any(), any()))
+                .thenReturn("m-1");
+        bridge.onEvent(new ToolCallStartEvent(REASON_ID, "call-1", "search_knowledge"));
+        bridge.onEvent(new ToolResultEndEvent(ACT_ID, "call-1", "search_knowledge", ToolResultState.ERROR));
+        bridge.onEvent(new TextBlockDeltaEvent(REASON_ID, "answer-1", "Example answer"));
+        bridge.onComplete();
+
+        assertThat(capturedBlocks()).anySatisfy(block -> {
+            assertThat(block.getKind()).isEqualTo("tool");
+            assertThat(block.getStatus()).isEqualTo("failed");
+        });
+        verify(sender, never()).sendEvent(eq("hint"), any());
+        verify(sender).sendEvent("finish", new AgentCompletionPayload("m-1", TITLE, "NORMAL", 0L));
+        verify(sender).sendEvent("done", "[DONE]");
+    }
+
+    @Test
+    void shouldWarnWhenAnswerAfterMixedToolResultsHasNoSavedMessageId() {
+        when(conversationService.addAssistantMessage(any(), any(), any(), any(), any(), any(), any(), any()))
+                .thenThrow(new IllegalStateException("synthetic insert exception"));
+        bridge.onEvent(new ToolCallStartEvent(REASON_ID, "call-1", "search_knowledge"));
+        bridge.onEvent(new ToolCallStartEvent(REASON_ID, "call-2", "search_knowledge"));
+        bridge.onEvent(new ToolResultEndEvent(ACT_ID, "call-1", "search_knowledge", ToolResultState.SUCCESS));
+        bridge.onEvent(new ToolResultEndEvent(ACT_ID, "call-2", "search_knowledge", ToolResultState.ERROR));
+        bridge.onEvent(new TextBlockDeltaEvent(REASON_ID, "answer-1", "Example answer"));
+        bridge.onComplete();
+
+        verify(sender).sendEvent(eq("hint"), any(AgentHintPayload.class));
+        verify(sender).sendEvent("finish", new AgentCompletionPayload(null, TITLE, "NORMAL", 0L));
+    }
+
+    @Test
+    void shouldNotWarnWhenFailedToolHasNoVisibleAnswer() {
+        when(conversationService.addAssistantMessage(any(), any(), any(), any(), any(), any(), any(), any()))
+                .thenThrow(new IllegalStateException("synthetic insert exception"));
+        bridge.onEvent(new ToolCallStartEvent(REASON_ID, "call-1", "search_knowledge"));
+        bridge.onEvent(new ToolResultEndEvent(ACT_ID, "call-1", "search_knowledge", ToolResultState.ERROR));
+        bridge.onComplete();
+
+        verify(sender, never()).sendEvent(eq("hint"), any());
+    }
+
+    @Test
+    void shouldNotWarnWhenOnlyWhitespaceWasShown() {
+        bridge.onEvent(new TextBlockDeltaEvent(REASON_ID, "answer-1", " "));
+        bridge.onEvent(new AgentResultEvent(Msg.builder()
+                .role(MsgRole.ASSISTANT)
+                .textContent("Example fallback answer")
+                .build()));
+        bridge.onComplete();
+
+        verify(sender, never()).sendEvent(eq("hint"), any());
+    }
+
+    @Test
+    void shouldKeepInterruptedAnswerOnItsExistingErrorPath() {
+        when(conversationService.addAssistantMessage(any(), any(), any(), any(), any(), any(), any(), any()))
+                .thenThrow(new IllegalStateException("synthetic insert exception"));
+        bridge.onEvent(new TextBlockDeltaEvent(REASON_ID, "answer-1", "Example partial answer"));
+        bridge.onError(new IllegalStateException("synthetic stream interruption"));
+
+        verify(sender, never()).sendEvent(eq("hint"), any());
+        verify(sender).sendEvent("finish", new AgentCompletionPayload(null, TITLE, "INTERRUPTED", 0L));
+        verify(sender).sendEvent("done", "[DONE]");
     }
 
     /**
@@ -321,6 +434,7 @@ class AgentStreamEventBridgeTest {
             assertThat(block.getKind()).isEqualTo("answer");
             assertThat(block.getText()).isEqualTo("前半后半");
         });
+        verify(sender, never()).sendEvent(eq("hint"), any());
     }
 
     @Test
@@ -377,6 +491,7 @@ class AgentStreamEventBridgeTest {
         when(conversationService.addAssistantMessage(any(), any(), any(), any(), any(), any(), any(), any()))
                 .thenThrow(new IllegalStateException("连接池打满"));
 
+        bridge.onEvent(new TextBlockDeltaEvent(REASON_ID, "answer-1", "Example text before confirmation"));
         bridge.onEvent(new ToolCallStartEvent("r-1", "call-1", "leave_submit"));
         bridge.onEvent(new RequireUserConfirmEvent("r-1", List.of(
                 ToolUseBlock.builder().id("call-1").name("leave_submit").input(Map.of("day", "9-14")).build())));
@@ -384,8 +499,10 @@ class AgentStreamEventBridgeTest {
 
         // 卡片凭 messageId 续跑，没落库就没有这个凭据，发出去用户点了也结算不了
         verify(sender, never()).sendEvent(eq("confirm"), any());
-        verify(sender).sendEvent(eq("finish"), any());
-        verify(sender).sendEvent(eq("hint"), any());
+        verify(sender).sendEvent("finish", new AgentCompletionPayload(null, TITLE, "INTERRUPTED", 0L));
+        verify(sender).sendEvent("hint",
+                new AgentHintPayload("AGENT_HINT", "系统繁忙，这一步没有执行；这条会话已无法继续，请新建会话重试"));
+        verify(sender, times(1)).sendEvent(eq("hint"), any());
     }
 
     /**
@@ -812,17 +929,26 @@ class AgentStreamEventBridgeTest {
     }
 
     private AgentStreamEventBridge newBridge() {
-        return newBridge(new ResolvedCatalog("知识库工具描述", null, List.of(), List.of(), List.of()));
+        return newBridge(emptyCatalog());
+    }
+
+    private ResolvedCatalog emptyCatalog() {
+        return new ResolvedCatalog("知识库工具描述", null, List.of(), List.of(), List.of());
     }
 
     private AgentStreamEventBridge newBridge(ResolvedCatalog catalog) {
+        return newBridge(catalog, null);
+    }
+
+    private AgentStreamEventBridge newBridge(ResolvedCatalog catalog, String answerLanguage) {
         return AgentStreamEventBridge.builder()
                 .runHandle(new AgentRunHandle(TASK_ID, sender, taskManager, facts, null))
                 .conversationService(conversationService)
                 .catalog(catalog)
+                .answerLanguage(answerLanguage)
                 .conversationId(CONVERSATION_ID)
                 .userId(USER_ID)
-                .title("会话标题")
+                .title(TITLE)
                 .replyToMessageId("m-3003")
                 .clock(clock)
                 .facts(facts)
