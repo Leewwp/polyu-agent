@@ -2,7 +2,7 @@
 """回放器单测（#488 T3 §6）：合成小样本验证聚合与 SQL 对照逻辑，零 DB。
 
 真实回放（本地库全量含 tool 块消息）由 replay.py CLI 离线跑，
-本测试只锁定聚合/对照/报告行为。
+本测试锁定聚合、对照、报告和命令行入口的退出码。
 """
 from __future__ import annotations
 
@@ -85,3 +85,86 @@ class TestReplay:
         # 断言器口径（排除 flush_memory）单独披露
         assert result["raw"]["per_name"]["flush_memory"] == 1
         assert result["comparator"]["per_name"].get("flush_memory") is None
+
+    def test_cli_passes_and_writes_report(self, case, capsys):
+        dump, agg, out = case
+        assert replay.main(["--dump", str(dump), "--sql-agg", str(agg),
+                            "--out", str(out)]) == 0
+        stdout, stderr = capsys.readouterr()
+        assert stdout.strip() == "[replay] rows=3 parse_errors=0 mismatches=0 -> OK"
+        assert stderr == ""
+        report = out.read_text(encoding="utf-8")
+        assert "- 解析异常：0。" in report
+        assert "- 对照结论：一致。" in report
+
+    def test_malformed_jsonl_reports_physical_lines_and_continues(self, case, capsys):
+        dump, agg, out = case
+        invalid_json = '{"synthetic_invalid":'
+        array = '["synthetic_array"]'
+        dump.write_text("\n".join([
+            json.dumps(DUMP_ROWS[0]), invalid_json, "  ", array, "null",
+            json.dumps(DUMP_ROWS[1]), json.dumps(DUMP_ROWS[2]), "",
+        ]), encoding="utf-8")
+
+        result = replay.run_replay(str(dump), str(agg))
+        assert result["rows"] == 3
+        assert result["parse_errors"] == 3
+        expected_errors = [
+            "第 2 行：无法解码 JSON",
+            "第 4 行：JSON 顶层必须是对象",
+            "第 5 行：JSON 顶层必须是对象",
+        ]
+        assert result["error_samples"] == expected_errors
+        assert result["raw"] == {key: SQL_AGG[key] for key in ("name_status", "per_name")}
+        assert result["comparator"] == {"per_name": {"search_knowledge": 2}}
+        assert result["message_status"] == SQL_AGG["message_status"]
+        assert result["mismatches"] == []
+
+        assert replay.main(["--dump", str(dump), "--sql-agg", str(agg),
+                            "--out", str(out)]) == 1
+        stdout, stderr = capsys.readouterr()
+        assert stdout.strip() == "[replay] rows=3 parse_errors=3 mismatches=0 -> FAIL"
+        assert stderr == ""
+        report = out.read_text(encoding="utf-8")
+        assert f"- 解析异常：3（样例：{expected_errors}）" in report
+        assert "- 对照结论：一致。" in report
+        for output in (report, stdout, stderr):
+            for text in (invalid_json, array, "synthetic_invalid", "synthetic_array",
+                         "null", "Traceback"):
+                assert text not in output
+
+    @pytest.mark.parametrize(("decoder_raises", "reason"), [
+        (False, "JSON 顶层必须是对象"),
+        (True, "无法解码 JSON"),
+    ])
+    def test_deep_array_is_rejected_without_leaking_input(
+            self, case, capsys, monkeypatch, decoder_raises, reason):
+        dump, agg, out = case
+        marker = "synthetic_deep_array"
+        nested_array = "[" * 64 + json.dumps(marker) + "]" * 64
+        assert isinstance(json.loads(nested_array), list)
+        dump.write_text(nested_array + "\n" + dump.read_text(encoding="utf-8"),
+                        encoding="utf-8")
+
+        if decoder_raises:
+            original_loads = json.loads
+
+            def loads_with_recursion_error(text, **kwargs):
+                if text == nested_array + "\n":
+                    raise RecursionError(f"合成解码异常：{text}")
+                return original_loads(text, **kwargs)
+
+            monkeypatch.setattr(replay.json, "loads", loads_with_recursion_error)
+
+        assert replay.main(["--dump", str(dump), "--sql-agg", str(agg),
+                            "--out", str(out)]) == 1
+        stdout, stderr = capsys.readouterr()
+        assert stdout.strip() == "[replay] rows=3 parse_errors=1 mismatches=0 -> FAIL"
+        assert stderr == ""
+        report = out.read_text(encoding="utf-8")
+        assert f"- 解析异常：1（样例：['第 1 行：{reason}']）" in report
+        assert "- 对照结论：一致。" in report
+        for output in (report, stdout, stderr):
+            assert marker not in output
+            assert "合成解码异常" not in output
+            assert "Traceback" not in output
