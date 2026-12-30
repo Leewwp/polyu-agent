@@ -77,11 +77,13 @@ def run_replay(dump_path: str, sql_agg_path: str, out_path: Optional[str] = None
     parse_errors: List[str] = []
     parsed_blocks_list = []
     msg_status_dist = collections.Counter()
-    with open(dump_path, encoding="utf-8") as fh:
+    with open(dump_path, encoding="utf-8", errors="surrogateescape") as fh:
         for line_number, line in enumerate(fh, start=1):
             if not line.strip():
                 continue
             try:
+                # 逐行校验 UTF-8，避免读取缓冲区中的坏字节中断整份回放。
+                line.encode("utf-8")
                 row = json.loads(line, parse_constant=_reject_json_constant)
             except (ValueError, RecursionError):
                 parse_errors.append(f"第 {line_number} 行：非法 JSON")

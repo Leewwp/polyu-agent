@@ -54,6 +54,8 @@ def case(tmp_path):
     ("bad_line", "diagnostic", "expected_exit_code"),
     [
         pytest.param('{"synthetic_malformed":', "第 3 行：非法 JSON", 1, id="invalid-json"),
+        pytest.param(b'{"extra":"synthetic_utf8_\xff"}', "第 3 行：非法 JSON", 1,
+                     id="invalid-utf8"),
         pytest.param('["synthetic_array"]', "第 3 行：JSON 顶层必须是对象", 1, id="array"),
         pytest.param("null", "第 3 行：JSON 顶层必须是对象", 1, id="null"),
         pytest.param(
@@ -77,8 +79,10 @@ def test_cli_reports_malformed_rows(case, bad_line, diagnostic, expected_exit_co
     monkeypatch.setenv("PYTHONINTMAXSTRDIGITS", "4300")
     dump, agg, out = case
     if bad_line is not None:
-        valid_rows = dump.read_text(encoding="utf-8")
-        dump.write_text(f"\n \t\n{bad_line}\n{valid_rows}", encoding="utf-8")
+        if isinstance(bad_line, str):
+            bad_line = bad_line.encode("utf-8")
+        valid_rows = dump.read_bytes()
+        dump.write_bytes(b"\n \t\n" + bad_line + b"\n" + valid_rows)
 
     completed = subprocess.run(
         [sys.executable, replay.__file__, "--dump", str(dump), "--sql-agg", str(agg),
@@ -98,7 +102,8 @@ def test_cli_reports_malformed_rows(case, bad_line, diagnostic, expected_exit_co
     for output in (report, completed.stdout, completed.stderr):
         assert "Traceback" not in output
         if bad_line is not None:
-            assert bad_line not in output
+            assert bad_line not in output.encode("utf-8")
+        assert "synthetic_utf8_" not in output
 
 
 class TestReplay:
