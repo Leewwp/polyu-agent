@@ -104,13 +104,13 @@ describe("AgentSharePage（issue #91 壳化视图）", () => {
     setup();
 
     // 壳在场：侧栏品牌/新对话/内容导航条目与游客卡（真实产品观感）
-    await waitFor(() => {
-      expect(screen.getByText("PolyUGuide")).toBeTruthy();
-    });
+    expect(screen.getByText("PolyUGuide")).toBeTruthy();
     expect(screen.getByRole("button", { name: "新对话" })).toBeTruthy();
     expect(screen.getByRole("link", { name: /精选/ }).getAttribute("href")).toBe("/");
     expect(screen.getByRole("link", { name: /热点榜/ }).getAttribute("href")).toBe("/hot");
     expect(screen.getByText(/游客身份 · 每日 3 次免登录 Agent 对话/)).toBeTruthy();
+
+    expect(await screen.findByRole("heading", { level: 2, name: "申请步骤" })).toBeTruthy();
 
     // 侧栏「最近对话」=被分享会话单条目（固定 active、只读徽标、非链接不可切换）；
     // 快照标题同时出现在桌面顶栏标题位（fluid 档分享视图标题=快照标题）
@@ -122,7 +122,6 @@ describe("AgentSharePage（issue #91 壳化视图）", () => {
     // 主体=AgentTurnItem 同款渲染：轮次卡+markdown（标题）逐字还原
     expect(screen.getByText("TURN 1")).toBeTruthy();
     expect(screen.getByText("如何申请宿舍？")).toBeTruthy();
-    expect(screen.getByRole("heading", { level: 2, name: "申请步骤" })).toBeTruthy();
 
     // 来源徽章（v2）：计数在答案下方，展开见 docName/excerpt
     expect(screen.getByText("2 篇来源")).toBeTruthy();
