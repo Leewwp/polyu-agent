@@ -79,6 +79,10 @@ public class AgentStreamEventBridge {
 
     private static final String HINT_AGENT = "AGENT_HINT";
     private static final String HINT_MAX_ITERATIONS = "MAX_ITERATIONS";
+    private static final String NOTICE_HISTORY_UNCONFIRMED =
+            "这条回答可能不会出现在历史记录中。如需保留，请在刷新前保存正文。";
+    private static final String NOTICE_HISTORY_UNCONFIRMED_EN =
+            "This answer may not appear in your chat history. To keep it, save the text before refreshing.";
     /**
      * 工具结果截断上限
      */
@@ -106,7 +110,7 @@ public class AgentStreamEventBridge {
     private final String title;
     private final String replyToMessageId;
     /**
-     * 本轮回答语言（"zh"/"en"，可空），只影响系统直接输出的中断提示文案
+     * 本轮回答语言（"zh"/"en"，可空），用于选择系统提示文案
      */
     private final String answerLanguage;
     /**
@@ -213,12 +217,15 @@ public class AgentStreamEventBridge {
             }
             String content;
             boolean resend;
+            boolean hasVisibleAnswer;
             synchronized (stateLock) {
                 String streamed = textOf(TextKind.ANSWER);
                 // 优先用流式增量，为空时回退到终答消息
-                content = StrUtil.isNotBlank(streamed) ? streamed : fallbackText;
+                boolean hasStreamedAnswer = StrUtil.isNotBlank(streamed);
+                content = hasStreamedAnswer ? streamed : fallbackText;
                 // 非流式场景没有增量，块和增量都要一次性补发
                 resend = streamed.isEmpty() && StrUtil.isNotBlank(content);
+                hasVisibleAnswer = hasStreamedAnswer || resend;
                 if (resend) {
                     appendTextBlock(TextKind.ANSWER, content, false);
                 }
@@ -228,6 +235,9 @@ public class AgentStreamEventBridge {
                         new AgentMessageDelta(TextKind.ANSWER.kind, content));
             }
             String messageId = settleAndPersistMessage(content, AgentMessageStatus.NORMAL);
+            if (messageId == null && hasVisibleAnswer) {
+                onHint("en".equals(answerLanguage) ? NOTICE_HISTORY_UNCONFIRMED_EN : NOTICE_HISTORY_UNCONFIRMED);
+            }
             sendTerminal(AgentSSEEventType.FINISH,
                     new AgentCompletionPayload(messageId, title, AgentMessageStatus.NORMAL.name(), facts.settleRun()));
         });
@@ -668,7 +678,7 @@ public class AgentStreamEventBridge {
 
     /**
      * 本轮块收口后落库：封口文本块、未完工具按返回结果收口、补发封口帧与工具终态，最后写库
-     * 调用方拿到 null 表示没写进去，此时不能再发带 messageId 的收尾事件
+     * 调用方拿到 null 表示未取得可确认落库的消息 ID
      */
     private String settleAndPersistMessage(String content, AgentMessageStatus status) {
         String thinking;
