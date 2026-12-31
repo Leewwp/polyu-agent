@@ -25,6 +25,7 @@ import org.junit.jupiter.api.Test;
 
 import java.io.InterruptedIOException;
 import java.lang.reflect.UndeclaredThrowableException;
+import java.time.Clock;
 import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -308,16 +309,17 @@ class ModelRoutingExecutorTest {
     }
 
     @Test
-    void normalServiceFailureStillOpensAndRecoversAtThreshold() throws InterruptedException {
+    void normalServiceFailureStillOpensAndRecoversAtThreshold() {
         AIModelProperties properties = new AIModelProperties();
         properties.getSelection().setFailureThreshold(1);
         properties.getSelection().setOpenDurationMs(30L);
-        ModelHealthStore healthStore = new ModelHealthStore(properties);
+        Clock clock = mock(Clock.class);
+        when(clock.millis()).thenReturn(1_000L);
+        ModelHealthStore healthStore = new ModelHealthStore(properties, clock);
         ModelRoutingExecutor executor = new ModelRoutingExecutor(healthStore);
         ModelTarget primary = target("primary", "bailian");
         ModelTarget fallback = target("fallback", "deepseek");
         AtomicInteger primaryCalls = new AtomicInteger();
-        AtomicReference<Boolean> primaryHealthy = new AtomicReference<>(false);
 
         // 首选普通故障 -> 降级到备选，首选熔断
         String first = executor.executeWithFallback(
@@ -325,10 +327,7 @@ class ModelRoutingExecutorTest {
                 (client, target) -> {
                     if (target == primary) {
                         primaryCalls.incrementAndGet();
-                        if (!primaryHealthy.get()) {
-                            throw new IllegalStateException("provider unavailable");
-                        }
-                        return "primary-ok";
+                        throw new IllegalStateException("provider unavailable");
                     }
                     return "fallback-ok";
                 });
@@ -336,13 +335,17 @@ class ModelRoutingExecutorTest {
         assertThat(healthStore.isUnavailable(primary.id())).isTrue();
 
         // 开放期结束进入半开探测，恢复后关闭熔断
-        Thread.sleep(60L);
-        primaryHealthy.set(true);
+        when(clock.millis()).thenReturn(1_029L);
+        assertThat(healthStore.isUnavailable(primary.id())).isTrue();
+        assertThat(healthStore.allowCall(primary.id())).isNull();
+
+        when(clock.millis()).thenReturn(1_030L);
         String second = executor.executeWithFallback(
                 ModelCapability.CHAT, List.of(primary, fallback), ModelTarget::id,
                 (client, target) -> {
                     if (target == primary) {
                         primaryCalls.incrementAndGet();
+                        assertThat(healthStore.allowCall(primary.id())).isNull();
                         return "primary-ok";
                     }
                     return "fallback-ok";
@@ -350,6 +353,7 @@ class ModelRoutingExecutorTest {
         assertThat(second).isEqualTo("primary-ok");
         assertThat(healthStore.isUnavailable(primary.id())).isFalse();
         assertThat(primaryCalls).hasValue(2);
+        assertThat(healthStore.allowCall(primary.id())).isEqualTo(new ModelHealthStore.CallPermit(primary.id(), 0L));
     }
 
     private static ModelTarget target(String id, String provider) {
