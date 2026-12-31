@@ -21,6 +21,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.time.LocalDate;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -133,20 +134,248 @@ class ChunkDateFactsTest {
     }
 
     @Test
-    @DisplayName("活动区间句式非截止语义（#376：报名期句式依赖不可靠，保守不落截止）")
-    void periodRangeNotDeadline() {
-        ChunkDateFacts.Dates dates = ChunkDateFacts.extract(
-                "Subject Registration Period: 28 to 30 August 2026");
-        assertNull(dates.activityEndDate());
+    void explicitlyDatedActivityRangesUseTheirTerminalDay() {
+        assertEquals(LocalDate.of(2026, 8, 30),
+                ChunkDateFacts.extract("Subject Registration Period: 28 to 30 August 2026").activityEndDate());
+        assertEquals(LocalDate.of(2026, 10, 6),
+                ChunkDateFacts.extract("Application period: 4 August – 6 October 2026").activityEndDate());
+        assertEquals(LocalDate.of(2026, 11, 21),
+                ChunkDateFacts.extract("Exhibition: October 31–November 21, 2026").activityEndDate());
+        assertEquals(LocalDate.of(2026, 9, 8),
+                ChunkDateFacts.extract("Festival: 3-4 & 7-8 September 2026").activityEndDate());
+        assertEquals(LocalDate.of(2026, 3, 18),
+                ChunkDateFacts.extract("Workshop: 17 & 18 March 2026").activityEndDate());
+        assertEquals(LocalDate.of(2026, 8, 14),
+                ChunkDateFacts.extract("展览：2026年8月12日至14日").activityEndDate());
     }
 
     @Test
-    @DisplayName("多个截止命中取正文位置最早的一处（确定性）")
-    void earliestPositionWins() {
-        ChunkDateFacts.Dates dates = ChunkDateFacts.extract(
-                "[Payment Deadline: 1 September 2026] Payment of Tuition Fee (Semester One)\n"
-                        + "[Payment Deadline: 24 June 2027] Payment of Tuition Fee (Summer Term)");
-        assertEquals(LocalDate.of(2026, 9, 1), dates.activityEndDate());
+    void explicitDeadlineTakesPriorityWithinTheSameActivity() {
+        assertEquals(LocalDate.of(2026, 9, 30),
+                ChunkDateFacts.extract("Application Deadline:\n\n1 - 30 Sept 2026").activityEndDate());
+        assertEquals(LocalDate.of(2026, 9, 23), ChunkDateFacts.extract("""
+                ## The Workshop
+                Date: 28 September 2026
+                Registration deadline: 23 September 2026
+                """).activityEndDate());
+    }
+
+    @Test
+    void labelsUseOnlyTheirOwnField() {
+        assertEquals(LocalDate.of(2027, 11, 13),
+                ChunkDateFacts.extract("Robotics Workshop Date: 12 and 13 November 2027").activityEndDate());
+        assertEquals(LocalDate.of(2027, 4, 7),
+                ChunkDateFacts.extract("Dates: 6 & 7 April 2027 (Tuesday & Wednesday)").activityEndDate());
+        assertNull(ChunkDateFacts.extract("Signature: __________ Date: \nUpdated on 12 June 2026").activityEndDate());
+        assertNull(ChunkDateFacts.extract("Date: To be confirmed; updated 12 June 2026").activityEndDate());
+        assertNull(ChunkDateFacts.extract("| Date: | Other field: 12 June 2026 |").activityEndDate());
+        assertNull(ChunkDateFacts.extract("Date: 12 June 2026 or 13 June 2026").activityEndDate());
+        assertNull(ChunkDateFacts.extract("Date: 12 June 2026/27").activityEndDate());
+        assertNull(ChunkDateFacts.extract("Date: To be confirmed. Workshop B starts on 12 June 2026").activityEndDate());
+        assertNull(ChunkDateFacts.extract("Deadline: To be confirmed. Workshop B starts on 12 June 2026").activityEndDate());
+        assertNull(ChunkDateFacts.extract("Deadline: Updated on 12 June 2026").activityEndDate());
+        assertNull(ChunkDateFacts.extract("Publication Date: 12 June 2026").activityEndDate());
+        assertNull(ChunkDateFacts.extract("Issue Date: 12 June 2026").activityEndDate());
+        assertNull(ChunkDateFacts.extract("Workshop A Date: 12 June 2026, Workshop B Deadline: 13 June 2026").activityEndDate());
+    }
+
+    @Test
+    void dateLabelsAcceptAnExplicitClockFieldAndRoomCode() {
+        LocalDate date = LocalDate.of(2026, 6, 12);
+        assertEquals(date, ChunkDateFacts.extract(
+                "Date: 12 June 2026 (Friday) Time: 2.30pm – 4.30pm Venue: B302").activityEndDate());
+        assertEquals(date, ChunkDateFacts.extract(
+                "Date: 12 June 2026 Time: 11:00 am - 12:00 noon").activityEndDate());
+    }
+
+    @Test
+    void additionalScopeOrUnknownFieldsAfterATimeDoNotQualifyTheDate() {
+        String prefix = "Date: 12 June 2026 (Friday) Time: 2.30pm – 4.30pm";
+        for (String tail : List.of(
+                " for returning applicants",
+                " Venue: B302 for returning applicants",
+                " Venue: B302 Eligibility: Returning applicants",
+                "; Eligibility: Returning applicants")) {
+            assertNull(ChunkDateFacts.extract(prefix + tail).activityEndDate(), tail);
+        }
+        assertNull(ChunkDateFacts.extract("Date: 12 June 2026 Time: 25:90 Venue: B302").activityEndDate());
+        assertNull(ChunkDateFacts.extract("""
+                Date: 12 June 2026 (Friday) Time: 2.30pm – 4.30pm Venue: B302
+                For returning applicants only.
+                """).activityEndDate());
+    }
+
+    @Test
+    void datesInSeparateActivitiesCannotSetTheBlockDeadline() {
+        assertNull(ChunkDateFacts.extract("""
+                [Payment Deadline: 1 September 2026] Payment of Tuition Fee (Semester One)
+                [Payment Deadline: 24 June 2027] Payment of Tuition Fee (Summer Term)
+                """).activityEndDate());
+        assertNull(ChunkDateFacts.extract("""
+                ### Workshop A (Application period: 4 Aug - 6 Oct 2026)
+                ### Workshop B - Deadline: 4 Sep 2026
+                """).activityEndDate());
+        assertNull(ChunkDateFacts.extract("""
+                ## Events
+                Event A Date: 12 June 2026
+                Event B Date: 12 June 2026
+                """).activityEndDate());
+        assertNull(ChunkDateFacts.extract("""
+                | Workshop A | 1 - 3 August 2026 |
+                | Workshop B | 1 - 3 August 2026 |
+                """).activityEndDate());
+        assertNull(ChunkDateFacts.extract("""
+                Date: To be confirmed
+                Date: 12 June 2026
+                """).activityEndDate());
+    }
+
+    @Test
+    void datesAndPendingDeadlinesInSeparatePlainSectionsDoNotInheritTheFirstDeadline() {
+        String first = "Visiting Seminar\nApplication deadline: 15 October 2026.\n\nVolunteer Induction\n";
+        assertNull(ChunkDateFacts.extract(first + "The induction is scheduled for 31 October 2026.").activityEndDate());
+        assertNull(ChunkDateFacts.extract(first + "Application deadline: to be announced.").activityEndDate());
+        assertNull(ChunkDateFacts.extract(first.replace("\n\n", "\n")
+                + "The induction is scheduled for 31 October 2026.").activityEndDate());
+    }
+
+    @Test
+    void dateAndDeadlineFieldsOfTheSameActivityShareAnOwner() {
+        LocalDate deadline = LocalDate.of(2026, 10, 15);
+        assertEquals(deadline, ChunkDateFacts.extract("""
+                Seminar
+                Dates: 30–31 October 2026
+                Application deadline: 15 October 2026
+                """).activityEndDate());
+        assertEquals(deadline, ChunkDateFacts.extract("""
+                ## Seminar
+                Date & Time: 31 October 2026 at 9 am
+                Application deadline: 15 October 2026
+                """).activityEndDate());
+        assertEquals(deadline, ChunkDateFacts.extract("""
+                | Seminar | Dates: 30–31 October 2026 | Application deadline: 15 October 2026 |
+                """).activityEndDate());
+        assertEquals(deadline, ChunkDateFacts.extract("""
+                ## Seminar
+                ### Registration
+                Application deadline: 15 October 2026
+
+                ### Access
+                The venue has a ramp.
+                """).activityEndDate());
+    }
+
+    @Test
+    void anUnusableDeadlineFieldCannotBorrowAnEventDateOrAnotherActivityDeadline() {
+        assertNull(ChunkDateFacts.extract("""
+                ## Seminar
+                Application deadline is yet to be confirmed, with the first class on 15 October 2026.
+                """).activityEndDate());
+        assertNull(ChunkDateFacts.extract("""
+                ## Upcoming Activities
+                ### Seminar
+                Application deadline: 15 October 2026.
+                ### Volunteer Induction
+                Application deadline: check with the organizer.
+                """).activityEndDate());
+        assertNull(ChunkDateFacts.extract("""
+                ## Upcoming Activities
+                ### Seminar
+                Application deadline: 15 October 2026.
+                ### Volunteer Induction
+                Applications open soon.
+                """).activityEndDate());
+    }
+
+    @Test
+    void fieldsAndExplicitSubjectRepeatTheSameActivityDeadline() {
+        LocalDate deadline = LocalDate.of(2026, 10, 15);
+        assertEquals(deadline, ChunkDateFacts.extract("""
+                ## Seminar
+                ### Application deadline
+                15 October 2026
+                ### Seminar schedule
+                Dates: 30–31 October 2026.
+                """).activityEndDate());
+        assertEquals(deadline, ChunkDateFacts.extract("""
+                ## Seminar
+                Seminar application deadline: 15 October 2026.
+                Seminar registration closes on 15 October 2026.
+                """).activityEndDate());
+    }
+
+    @Test
+    void undatedChildActivityDoesNotInheritTheParentDeadline() {
+        assertNull(ChunkDateFacts.extract("""
+                ## Seminar
+                Application deadline: 15 October 2026.
+                ### Volunteer Induction
+                Applications open soon.
+                """).activityEndDate());
+    }
+
+    @Test
+    void aQualifiedDeadlineNeedsTheActivityAsItsSubject() {
+        assertEquals(LocalDate.of(2026, 10, 15), ChunkDateFacts.extract("""
+                ## Campus Workshop
+                Application deadline for the Campus Workshop: 15 October 2026.
+                """).activityEndDate());
+        assertNull(ChunkDateFacts.extract("""
+                ## Campus Workshop
+                Application deadline for local students: 15 October 2026.
+                """).activityEndDate());
+    }
+
+    @Test
+    void deadlineScopeIsIndependentOfWhereTheQualifierAppears() {
+        for (String field : List.of(
+                "Application deadline for returning applicants is 15 October 2026.",
+                "Application deadline is 15 October 2026 for returning applicants.",
+                "For returning applicants, application deadline is 15 October 2026.",
+                "Returning applicants' application deadline is 15 October 2026.",
+                "Application deadline is 15 October 2026 (returning applicants only).",
+                "Application deadline is 15 October 2026; for returning applicants.",
+                "Application deadline is 15 October 2026.\nFor returning applicants only.",
+                "For returning applicants only.\nApplication deadline is 15 October 2026.")) {
+            assertNull(ChunkDateFacts.extract("## Campus Workshop\n" + field).activityEndDate(), field);
+        }
+
+        for (String field : List.of(
+                "Application deadline for the Campus Workshop is 15 October 2026.",
+                "Application deadline is 15 October 2026 for the Campus Workshop.",
+                "For the Campus Workshop, application deadline is 15 October 2026.")) {
+            assertEquals(LocalDate.of(2026, 10, 15),
+                    ChunkDateFacts.extract("## Campus Workshop\n" + field).activityEndDate(), field);
+        }
+    }
+
+    @Test
+    void anotherUnresolvedDeadlinePreventsASingleBlockDeadline() {
+        assertNull(ChunkDateFacts.extract("""
+                ## Campus Workshop
+                Application deadline is 15 October 2026.
+                Registration deadline awaits confirmation.
+                """).activityEndDate());
+    }
+
+    @Test
+    void terminalYearMustBeExplicitlyPartOfTheDateExpression() {
+        assertNull(ChunkDateFacts.extract("2026 Festival (1–3 September)").activityEndDate());
+        assertNull(ChunkDateFacts.extract("| 2026 | September | 1–3 |").activityEndDate());
+        assertNull(ChunkDateFacts.extract("Event: 1–3 September 2026/27").activityEndDate());
+        assertNull(ChunkDateFacts.extract("Date: 30 and 31 February 2026").activityEndDate());
+        assertNull(ChunkDateFacts.extract("Time: 11.30–15.00").activityEndDate());
+        assertNull(ChunkDateFacts.extract("""
+                Summer Camp A
+
+                Summer Camp B takes place in June (6–18 June 2026).
+
+                Summer Camp C
+                """).activityEndDate());
+        assertNull(ChunkDateFacts.extract("""
+                ### Workshop A: 12–14 August 2026
+                ### Workshop B: 1–3 September
+                """).activityEndDate());
     }
 
     @Test

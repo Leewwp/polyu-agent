@@ -17,31 +17,23 @@
 
 package com.nageoffer.ai.ragent.core.chunk.dates;
 
+import java.time.DateTimeException;
 import java.time.LocalDate;
+import java.time.Month;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
-import java.util.Optional;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * 块文本日期事实抽取（#411，规则依据=#376 research/date-structure-376-20261011 结论）
- * <p>
- * 纯函数、无状态、不依赖 Spring——发布与截止两族语义各自独立（发布≠截止，不得互替）：
- * <ul>
- *   <li>发布时间（{@code sourceDate}）：页面发布/更新日期，只认显式发布标记
- *       （{@code Updated on 21 July 2026}、{@code 发布于 2026年7月21日} 等）；</li>
- *   <li>活动截止日期（{@code activityEndDate}）：报名/申请/缴费等条目级截止事实，
- *       只认显式截止标记（{@code Payment Deadline: 1 September 2026}、{@code 报名截止：…}
- *       及中文后缀式 {@code 2026年10月15日截止}）。</li>
- * </ul>
- * 缺失即缺失：无标记、仅年份、学年形态（{@code 26/27}、{@code 2026/27}）一律返回 null，
- * 不虚构、不推算、不做相对日期换算（#376 红线：学年误标为事件日期即制造错误）。
- * <p>
- * 同族多个标记命中时取正文出现位置最早的一处（确定性）；标记后的首个完整日期须在
- * 60 字符窗口内且历法有效（2 月 30 日按无效跳过继续找），窗口内无完整日期则该命中不产出。
+ * 抽取块文本中独立的资料发布日期与活动终日。
+ * 活动日期须属于同一活动，截止标记优先于日期标签与区间终日。
  */
 public final class ChunkDateFacts {
 
@@ -95,7 +87,7 @@ public final class ChunkDateFacts {
      * 截止标记：报名/申请/缴费等显式截止句式；en-022 语料形态（Registration was open until …）单列
      */
     private static final List<Pattern> DEADLINE_MARKERS = List.of(
-            Pattern.compile("(?i)\\bdeadline\\b"),
+            Pattern.compile("(?i)\\b(?:(?:registration|application|payment|submission)\\h+)?deadline\\b"),
             Pattern.compile("(?i)\\bclosing\\s+date\\b"),
             Pattern.compile("(?i)\\b(?:register|registration|apply|application|enrol|enrolment|enroll|enrollment|submit|submission|payment|pay)\\s+(?:by|before)\\b"),
             Pattern.compile("(?i)\\bopen\\s+until\\b"),
@@ -109,6 +101,116 @@ public final class ChunkDateFacts {
     /** 标记到日期的搜索窗口：超出视为日期不属于该标记（防跨句误配） */
     private static final int MARKER_DATE_WINDOW = 60;
 
+    private static final String DAY = "\\d{1,2}";
+    private static final String MONTH = "(?:" + MONTHS + ")\\.?(?![A-Za-z])";
+    private static final String YEAR = "\\d{4}(?![\\d/])";
+    private static final String DASH = "[–—\\-−~～－]";
+    private static final String INTERVAL_SEPARATOR = "\\h*(?:" + DASH + "|\\bto\\b)\\h*";
+    private static final String DAY_BOUNDARY = "(?<![\\p{L}\\d:/.])";
+    private static final String FIRST_DAY = "(?<first>" + DAY + ")";
+    private static final String FIRST_MONTH = "(?<firstMonth>" + MONTH + ")";
+    private static final String FIRST_YEAR = "(?<firstYear>" + YEAR + ")";
+    private static final String LAST_DAY = "(?<last>" + DAY + ")";
+    private static final String LAST_MONTH = "(?<month>" + MONTH + ")";
+    private static final String LAST_YEAR = "(?<year>" + YEAR + ")";
+    private static final String DAY_LIST_SEPARATOR = "\\h*(?:&|\\band\\b)\\h*";
+
+    private static final List<Pattern> ENGLISH_INTERVALS = List.of(
+            Pattern.compile("(?i)" + DAY_BOUNDARY + FIRST_DAY
+                    + "(?:\\h+" + FIRST_MONTH + "(?:\\h+" + FIRST_YEAR + ")?"
+                    + "(?:\\h*\\(\\d{1,2}:\\d{2}(?:am|pm)?\\))?)?"
+                    + INTERVAL_SEPARATOR
+                    + "(?:(?<firstEnd>" + DAY + ")" + DAY_LIST_SEPARATOR
+                    + "(?<lastStart>" + DAY + ")" + INTERVAL_SEPARATOR + ")?"
+                    + LAST_DAY + "\\h+" + LAST_MONTH + "\\h*,?\\h+" + LAST_YEAR),
+            Pattern.compile("(?i)(?<![\\p{L}])" + FIRST_MONTH + "\\h+" + FIRST_DAY
+                    + "(?:,?\\h+" + FIRST_YEAR + ")?" + INTERVAL_SEPARATOR
+                    + "(?:" + LAST_MONTH + "\\h+)?" + LAST_DAY + ",?\\h+" + LAST_YEAR));
+    private static final Pattern ENGLISH_DAY_LIST = Pattern.compile("(?i)" + DAY_BOUNDARY + FIRST_DAY
+            + DAY_LIST_SEPARATOR + LAST_DAY + "\\h+" + LAST_MONTH + "\\h*,?\\h+" + LAST_YEAR);
+    private static final Pattern CHINESE_INTERVAL = Pattern.compile("(?<!\\d)" + LAST_YEAR + "年"
+            + "(?<month>" + DAY + ")月\\h*" + FIRST_DAY + "日?\\h*(?:" + DASH + "|至|到)\\h*"
+            + "(?:(?<firstEnd>" + DAY + ")日?\\h*[及和与、,，&]\\h*"
+            + "(?<lastStart>" + DAY + ")日?\\h*(?:" + DASH + "|至|到)\\h*)?" + LAST_DAY + "日(?!\\d)");
+    private static final Pattern YEARLESS_INTERVAL = Pattern.compile("(?i)" + DAY_BOUNDARY
+            + DAY + "(?:\\h+" + MONTH + ")?" + INTERVAL_SEPARATOR + DAY + "\\h+" + MONTH
+            + "|(?<![\\d年])" + DAY + "月\\h*" + DAY + "日?\\h*(?:" + DASH + "|至|到)\\h*" + DAY + "日");
+    private static final Pattern DEADLINE_COPULA = Pattern.compile(
+            "(?i)^(?:(?:of|for|in)\\h+[^.!?。！？:：]{1,48}\\h+)?is\\b\\h*");
+    private static final Pattern DATE_VALUE_PREFIX = Pattern.compile(
+            "(?i)^(?:[:：]\\h*)?(?:(?:on|by|before)\\h+)?"
+                    + "(?:(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),?\\h+)?"
+                    + "(?:\\d{1,2}(?::\\d{2})?\\h*(?:am|pm)(?:\\h+[A-Z]{2,4})?\\h+on\\h+)?");
+    private static final Pattern FIELD_SECTION = Pattern.compile(
+            "(?i)(?:dates?(?:\\h*&\\h*time)?|schedule|(?:application|registration|enrol[lm]ent|enrollment|"
+                    + "payment|submission)(?:\\h+deadline)?|deadline|closing\\h+date|截止(?:日期|时间)?|报名截止(?:日期|时间)?)");
+    private static final Pattern INFORMATION_SECTION = Pattern.compile(
+            "(?i)access(?:ibility)?(?:\\h+(?:information|details))?");
+    private static final Pattern CHINESE_DEADLINE_FIELD = Pattern.compile(
+            "(?:(?:报名|申请|登记|缴费|递交)截止(?:日期|时间)?|截止(?:日期|时间))");
+    private static final Pattern DEADLINE_SCOPE = Pattern.compile(
+            "(?i)^for\\h+(?:the\\h+)?(?<scope>[^.!?。！？:：]{1,60}?)(?:\\h*[:：]\\h*|\\h+is\\h+)");
+    private static final Pattern ACADEMIC_YEAR_SCOPE = Pattern.compile("(?i)\\d{4}/\\d{2}(?:\\h+academic\\h+year)?");
+    private static final Pattern PREPOSED_SCOPE = Pattern.compile("(?i)^for\\h+(.+?)\\h*[,.:：—–-]$");
+    private static final Pattern POSTPOSED_SCOPE = Pattern.compile("(?i)^for\\h+(.+?)\\h*[.!?。！？]?$");
+    private static final String WEEKDAY = "Mon(?:day)?|Tue(?:sday)?|Wed(?:nesday)?|Thu(?:rsday)?|Fri(?:day)?|Sat(?:urday)?|Sun(?:day)?";
+    private static final Pattern WEEKDAY_NOTE = Pattern.compile(
+            "(?i)^\\h*\\((?:" + WEEKDAY + ")(?:\\h*(?:&|and)\\h*(?:" + WEEKDAY + "))?\\)");
+    private static final String CLOCK_TIME = "(?:(?:0?[1-9]|1[0-2])(?:[:.][0-5]\\d)?\\h*[ap]\\.?m\\.?"
+            + "|(?:12[:.]00\\h+)?(?:noon|midnight)|(?:[01]?\\d|2[0-3])[:.][0-5]\\d)";
+    private static final Pattern DATE_TIME_FIELDS = Pattern.compile(
+            "(?i)Time\\h*[:：]\\h*" + CLOCK_TIME + "(?:" + INTERVAL_SEPARATOR + CLOCK_TIME + ")?"
+                    + "(?:\\h+Venue\\h*[:：]\\h*(?:[A-Z][A-Z0-9-]*)?\\d[A-Z0-9-]*)?");
+    private static final Pattern PROSE_DEADLINE_PREFIX = Pattern.compile(
+            "(?i)(?:the(?:\\h+clearance)?|students\\h+should|"
+                    + "(?:read\\h+more\\h+)?(?:apply|register)\\h+now\\h*\\(|"
+                    + ".*\\ball\\h+\\p{L}+\\h+users\\h+should\\h+take\\h+note\\h+that\\h+the|"
+                    + "\\[|工作坊报名须知[:：])");
+    private static final Pattern DATE_PURPOSE = Pattern.compile(
+            "(?i)to\\h+(?:secure|reserve)\\h+(?:a|your)\\h+(?:seat|place)[.!?]?");
+    private static final Pattern FIELD_CLOSURE = Pattern.compile("^[\\h.。!！?？)）\\]]*$");
+    private static final Pattern SCOPE_CUE = Pattern.compile(
+            "(?i)^(?:for\\b|(?:only|exclusively)\\b|(?:(?:this|it|the deadline)\\h+)?(?:applies|applicable|available)\\b)"
+                    + "|\\b(?:only|exclusively)\\h+(?:for|to|applies?)\\b|\\b(?:only|exclusively)[.!?。！？]?$");
+    private static final Pattern SEPARATE_DEADLINE = Pattern.compile("(?i)\\b(?:separate|different|own|another)$");
+    private static final Pattern DEADLINE_RELATION = Pattern.compile("(?i)(?:by|before|until|on)$");
+    private static final Pattern SENTENCE_BOUNDARY = Pattern.compile(
+            "(?<![\\p{L}]\\.[\\p{L}]\\.)(?<=[.!?。！？])\\h+(?=\\p{L})");
+    private static final Pattern DATE_LABEL = Pattern.compile("(?i)\\bdates?(?<time>\\h*&\\h*time)?\\h*[:：]");
+    private static final Pattern MARKDOWN_HEADING = Pattern.compile("^\\h*(#{1,6})\\h+");
+    private static final Pattern FIELD_SEPARATOR = Pattern.compile("(?i)\\h*[|;；]\\h*|</t[dh]>\\h*<t[dh]\\b[^>]*>");
+    private static final Pattern HTML_FIELD_EDGE = Pattern.compile("(?i)^(?:<[^>]+>)+|(?:<[^>]+>)+$");
+    private static final Pattern TABLE_ROW_END = Pattern.compile("(?i)</tr\\s*>");
+
+    private enum ActivityDateKind {
+        DEADLINE, LABEL, INTERVAL, DATE_MENTION
+    }
+
+    private record Candidate(ActivityDateKind kind, LocalDate date, int line, int owner, boolean explicitSubject) {
+    }
+
+    private record Heading(int line, int level, String title, Heading parent, boolean attached) {
+        Heading activity() {
+            return attached ? parent.activity() : this;
+        }
+    }
+
+    private record DateMatch(LocalDate date, int start, int end) {
+    }
+
+    private record LabelMatch(ActivityDateKind kind, int start, int end) {
+    }
+
+    public record ActivityDate(LocalDate endDate, boolean ambiguous, boolean unresolved) {
+        private static final ActivityDate UNKNOWN = new ActivityDate(null, false, false);
+        private static final ActivityDate UNRESOLVED = new ActivityDate(null, false, true);
+        private static final ActivityDate AMBIGUOUS = new ActivityDate(null, true, false);
+
+        public boolean conflictsWith(LocalDate storedEndDate) {
+            return ambiguous || storedEndDate != null && (unresolved || endDate != null && !storedEndDate.equals(endDate));
+        }
+    }
+
     private ChunkDateFacts() {
     }
 
@@ -120,11 +222,461 @@ public final class ChunkDateFacts {
             return Dates.EMPTY;
         }
         LocalDate source = earliestMarkedDate(content, SOURCE_MARKERS);
-        LocalDate deadline = earliestMarkedDate(content, DEADLINE_MARKERS);
-        if (deadline == null) {
-            deadline = suffixDeadline(content).orElse(null);
+        return new Dates(source, activityDate(content).endDate());
+    }
+
+    public static ActivityDate activityDate(String content) {
+        if (content == null || content.isBlank()) {
+            return ActivityDate.UNKNOWN;
         }
-        return new Dates(source, deadline);
+
+        String[] lines = TABLE_ROW_END.matcher(content).replaceAll("$0\n").split("\\R");
+        List<Candidate> candidates = new ArrayList<>();
+        Map<Integer, Heading> headings = new HashMap<>();
+        Heading heading = null;
+        int firstLine = nextNonblankLine(lines, 0);
+        int paragraph = firstLine;
+        boolean ordinaryDate = false;
+
+        for (int line = firstLine; line < lines.length; line++) {
+            if (lines[line].isBlank()) {
+                paragraph = line + 1;
+                continue;
+            }
+            Matcher headingMatch = MARKDOWN_HEADING.matcher(lines[line]);
+            boolean isHeading = headingMatch.find();
+            String text = isHeading ? lines[line].substring(headingMatch.end()).strip() : lines[line].strip();
+            if (isHeading) {
+                int level = headingMatch.group(1).length();
+                Heading parent = heading;
+                while (parent != null && parent.level() >= level) {
+                    parent = parent.parent();
+                }
+                heading = new Heading(line, level, text, parent, parent != null && isAttachedSection(text, parent.activity()));
+                headings.put(line, heading);
+            }
+
+            if (heading == null && line > paragraph && !candidates.isEmpty() && line + 1 < lines.length
+                    && looksLikePlainTitle(lines[line]) && startsDateDetails(lines[line + 1])) {
+                paragraph = line;
+            }
+            Heading activity = heading == null ? null : heading.activity();
+            String[] fields = FIELD_SEPARATOR.split(text);
+            boolean row = text.startsWith("|") || text.toLowerCase(Locale.ROOT).contains("<tr");
+            boolean unboundSiblingField = fields.length > 1 && Arrays.stream(fields).map(String::strip)
+                    .anyMatch(field -> hasUnboundScope(field, activity) && activityLabels(field).isEmpty());
+            int owner = row ? line : activity == null ? paragraph : activity.line();
+            boolean scopedDate = row || activity != null || line > paragraph && looksLikePlainTitle(lines[paragraph]);
+            for (String field : fields) {
+                String value = HTML_FIELD_EDGE.matcher(field.strip()).replaceAll("").strip();
+                List<LabelMatch> labels = activityLabels(value);
+                List<DateMatch> intervals = intervalMatches(value);
+                int sourceMarker = firstSourceMarker(value);
+                int fromField = candidates.size();
+                int consumedThrough = line;
+                for (int index = 0; index < labels.size(); index++) {
+                    LabelMatch label = labels.get(index);
+                    int bound = index + 1 < labels.size() ? labels.get(index + 1).start() : value.length();
+                    String after = value.substring(label.end(), bound);
+                    after = after.substring(0, firstSourceMarker(after)).strip();
+                    String before = value.substring(0, label.start()).strip();
+                    String marker = value.substring(label.start(), label.end());
+                    LocalDate date = null;
+                    boolean isField = label.kind() != ActivityDateKind.DEADLINE;
+                    if (label.kind() == ActivityDateKind.DEADLINE) {
+                        Matcher copula = DEADLINE_COPULA.matcher(after);
+                        boolean hasCopula = copula.find();
+                        boolean delimited = after.startsWith(":") || after.startsWith("：");
+                        Matcher scope = DEADLINE_SCOPE.matcher(after);
+                        boolean qualified = scope.find();
+                        boolean chineseField = before.isEmpty() && CHINESE_DEADLINE_FIELD.matcher(marker).matches();
+                        boolean declared = delimited || hasCopula || qualified || chineseField
+                                || before.isEmpty() && !marker.equalsIgnoreCase("deadline")
+                                || PREPOSED_SCOPE.matcher(before).matches() || SEPARATE_DEADLINE.matcher(before).find()
+                                || DEADLINE_RELATION.matcher(marker).find();
+                        boolean standalone = !row && fields.length == 1 && before.isEmpty() && isStandaloneDeadline(after);
+                        date = suffixDeadline(value.substring(0, label.end()));
+                        if (date != null && !acceptsValueTail(after, activity) && !after.matches("前(?:提交|报名|申请|登记|递交)[。.]?")) {
+                            date = null;
+                        } else if (date == null && acceptsDeadlinePrefix(before, activity)) {
+                            if (qualified) {
+                                String subject = scope.group("scope").strip();
+                                if (isSupportedScope(subject, activity)) {
+                                    date = parseActivityValue(after.substring(scope.end()), activity);
+                                }
+                            } else {
+                                date = parseActivityValue(hasCopula ? after.substring(copula.end()) : after, activity);
+                            }
+                        }
+                        if (date == null && standalone) {
+                            int nextLine = nextNonblankLine(lines, line + 1);
+                            date = nextLine < lines.length ? standaloneDeadlineDate(lines[nextLine].strip()) : null;
+                            if (date != null) {
+                                consumedThrough = nextLine;
+                            }
+                        }
+                        isField = declared || standalone || date != null;
+                    } else if (label.kind() == ActivityDateKind.LABEL) {
+                        date = parseActivityValue(after, activity, fields.length == 1);
+                    }
+                    if (isField) {
+                        Matcher scope = PREPOSED_SCOPE.matcher(before);
+                        boolean explicitSubject = activity != null && (namesActivity(before, activity)
+                                || scope.matches() && isSupportedScope(scope.group(1), activity));
+                        int labelOwner = row || isHeading || before.isEmpty() || explicitSubject ? owner : line;
+                        boolean unboundScope = date != null && (unboundSiblingField
+                                || hasAdjacentUnboundScope(lines, line, consumedThrough, activity));
+                        candidates.add(new Candidate(label.kind(), unboundScope ? null : date, line, labelOwner, explicitSubject));
+                    }
+                }
+
+                for (DateMatch interval : intervals) {
+                    if (interval.start() < sourceMarker && (labels.isEmpty() || interval.start() < labels.get(0).start())) {
+                        boolean located = (row || heading != null || line == firstLine)
+                                && findActivityDate(value, value.length()) != null;
+                        candidates.add(new Candidate(ActivityDateKind.INTERVAL,
+                                located ? interval.date() : null, line, owner, false));
+                    }
+                }
+                Matcher yearless = YEARLESS_INTERVAL.matcher(value);
+                while (yearless.find()) {
+                    int start = yearless.start();
+                    if (intervals.stream().noneMatch(interval -> interval.start() <= start && start < interval.end())
+                            && start < sourceMarker && (labels.isEmpty() || start < labels.get(0).start())) {
+                        candidates.add(new Candidate(ActivityDateKind.INTERVAL, null, line, owner, false));
+                        break;
+                    }
+                }
+                if (candidates.size() - fromField > 1) {
+                    return ActivityDate.AMBIGUOUS;
+                }
+                line = consumedThrough;
+                if (candidates.size() == fromField && containsCompleteDate(value, sourceMarker)) {
+                    ordinaryDate = true;
+                    if (scopedDate) {
+                        candidates.add(new Candidate(ActivityDateKind.DATE_MENTION, null, line, owner, false));
+                    }
+                }
+            }
+        }
+
+        if (candidates.isEmpty()) {
+            // An old cutoff can have come from a complete date on a different line or field.
+            return ordinaryDate || !headings.isEmpty() || earliestMarkedDate(content, DEADLINE_MARKERS) != null
+                    ? ActivityDate.UNRESOLVED : ActivityDate.UNKNOWN;
+        }
+        Candidate first = candidates.get(0);
+        if (hasOtherHeading(headings, first)
+                || candidates.stream().anyMatch(candidate -> candidate.owner() != first.owner())) {
+            return ActivityDate.AMBIGUOUS;
+        }
+
+        LocalDate selected = null;
+        for (ActivityDateKind kind : ActivityDateKind.values()) {
+            List<Candidate> family = candidates.stream().filter(candidate -> candidate.kind() == kind).toList();
+            if (family.isEmpty()) {
+                continue;
+            }
+            if (kind == ActivityDateKind.DATE_MENTION) {
+                break;
+            }
+            Candidate preferred = family.get(0);
+            if (family.stream().skip(1).anyMatch(candidate -> !sameObservation(headings, preferred, candidate))) {
+                return ActivityDate.AMBIGUOUS;
+            }
+            if (selected == null) {
+                if (preferred.date() == null) {
+                    return ActivityDate.UNRESOLVED;
+                }
+                selected = preferred.date();
+            }
+        }
+        return selected == null ? ActivityDate.UNRESOLVED : new ActivityDate(selected, false, false);
+    }
+
+    private static boolean startsDateDetails(String line) {
+        return containsCompleteDate(line, firstSourceMarker(line)) || !activityLabels(line).isEmpty();
+    }
+
+    private static boolean looksLikePlainTitle(String line) {
+        String text = line.strip();
+        return !text.isEmpty() && !text.startsWith("-")
+                && ".!?。！？".indexOf(text.charAt(text.length() - 1)) < 0
+                && !containsCompleteDate(text, text.length());
+    }
+
+    private static boolean containsCompleteDate(String text, int limit) {
+        Matcher date = FULL_DATE.matcher(text);
+        while (date.find() && date.end() <= limit) {
+            if (toLocalDate(date) != null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasOtherHeading(Map<Integer, Heading> headings, Candidate candidate) {
+        Heading activity = headings.get(candidate.owner());
+        if (activity == null) {
+            activity = headings.values().stream()
+                    .filter(heading -> heading.line() <= candidate.line())
+                    .max(Comparator.comparingInt(Heading::line))
+                    .map(Heading::activity)
+                    .orElse(null);
+        }
+        for (Heading heading : headings.values()) {
+            if (!heading.attached()) {
+                Heading ancestor = activity;
+                while (ancestor != null && ancestor != heading) {
+                    ancestor = ancestor.parent();
+                }
+                if (ancestor == null) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean sameObservation(Map<Integer, Heading> headings, Candidate first, Candidate other) {
+        return first.date() != null && first.date().equals(other.date()) && headings.containsKey(first.owner())
+                && (first.explicitSubject() && other.explicitSubject()
+                    || (first.line() == first.owner() || other.line() == other.owner()) && first.line() != other.line());
+    }
+
+    private static boolean isAttachedSection(String text, Heading activity) {
+        String title = text.split("[:：]", 2)[0].strip();
+        String subject = activity.title();
+        String role = subjectPrefix(title, subject) ? title.substring(subject.length()).strip() : title;
+        return FIELD_SECTION.matcher(role).matches() || INFORMATION_SECTION.matcher(role).matches();
+    }
+
+    private static boolean namesActivity(String text, Heading activity) {
+        String title = activity.title();
+        return text.equalsIgnoreCase(title)
+                || subjectPrefix(text, title) && FIELD_SECTION.matcher(text.substring(title.length()).strip()).matches();
+    }
+
+    private static boolean subjectPrefix(String text, String subject) {
+        return text.length() > subject.length()
+                && text.regionMatches(true, 0, subject, 0, subject.length())
+                && Character.isWhitespace(text.charAt(subject.length()));
+    }
+
+    private static boolean isStandaloneDeadline(String after) {
+        return after.isEmpty() || after.equals(":") || after.equals("：");
+    }
+
+    private static LocalDate parseActivityValue(String value, Heading activity) {
+        return parseActivityValue(value, activity, false);
+    }
+
+    private static LocalDate parseActivityValue(String value, Heading activity, boolean allowTimeField) {
+        String dateText = DATE_VALUE_PREFIX.matcher(value).replaceFirst("").strip();
+        DateMatch match = findActivityDate(dateText, MARKER_DATE_WINDOW);
+        if (match == null || match.start() != 0) {
+            return null;
+        }
+        String tail = dateText.substring(match.end());
+        boolean timed = allowTimeField && DATE_TIME_FIELDS.matcher(WEEKDAY_NOTE.matcher(tail).replaceFirst("").strip()).matches();
+        return timed || acceptsValueTail(tail, activity) ? match.date() : null;
+    }
+
+    private static boolean acceptsDeadlinePrefix(String before, Heading activity) {
+        if (before.isEmpty() || activity != null && namesActivity(before, activity)) {
+            return true;
+        }
+        Matcher scope = PREPOSED_SCOPE.matcher(before);
+        if (scope.matches()) {
+            return isSupportedScope(scope.group(1), activity);
+        }
+        Matcher boundary = SENTENCE_BOUNDARY.matcher(before);
+        int start = 0;
+        while (boundary.find()) {
+            start = boundary.end();
+        }
+        String currentClause = before.substring(start).strip();
+        return currentClause.endsWith(".") && !SCOPE_CUE.matcher(currentClause).find()
+                || PROSE_DEADLINE_PREFIX.matcher(currentClause).matches();
+    }
+
+    private static boolean acceptsValueTail(String suffix, Heading activity) {
+        String tail = WEEKDAY_NOTE.matcher(suffix).replaceFirst("").strip();
+        if (FIELD_CLOSURE.matcher(tail).matches() || DATE_PURPOSE.matcher(tail).matches()) {
+            return true;
+        }
+        if (tail.startsWith("]") || tail.startsWith(".") || tail.startsWith("。")) {
+            String following = tail.substring(1).strip();
+            return !hasUnboundScope(following, activity);
+        }
+        Matcher scope = POSTPOSED_SCOPE.matcher(tail);
+        return scope.matches() && isSupportedScope(scope.group(1), activity);
+    }
+
+    private static boolean hasAdjacentUnboundScope(String[] lines, int first, int last, Heading activity) {
+        int previous = first - 1;
+        int next = nextNonblankLine(lines, last + 1);
+        while (previous >= 0 && lines[previous].isBlank()) {
+            previous--;
+        }
+        return previous >= 0 && standaloneScope(lines[previous], activity)
+                || next < lines.length && standaloneScope(lines[next], activity);
+    }
+
+    private static boolean standaloneScope(String text, Heading activity) {
+        return hasUnboundScope(text.strip(), activity) && activityLabels(text).isEmpty();
+    }
+
+    private static boolean hasUnboundScope(String value, Heading activity) {
+        if (!SCOPE_CUE.matcher(value).find()) {
+            return false;
+        }
+        Matcher scope = POSTPOSED_SCOPE.matcher(value);
+        return !scope.matches() || !isSupportedScope(scope.group(1), activity);
+    }
+
+    private static boolean isSupportedScope(String subject, Heading activity) {
+        String scope = subject.strip().replaceFirst("(?i)^the\\h+", "");
+        return activity != null && scope.equalsIgnoreCase(activity.title())
+                || ACADEMIC_YEAR_SCOPE.matcher(scope).matches();
+    }
+
+    private static int nextNonblankLine(String[] lines, int next) {
+        while (next < lines.length && lines[next].isBlank()) {
+            next++;
+        }
+        return next;
+    }
+
+    private static LocalDate standaloneDeadlineDate(String value) {
+        if (value.endsWith(".") || value.endsWith("。")) {
+            value = value.substring(0, value.length() - 1);
+        }
+        List<DateMatch> intervals = intervalMatches(value);
+        if (intervals.size() == 1 && intervals.get(0).start() == 0 && intervals.get(0).end() == value.length()) {
+            return intervals.get(0).date();
+        }
+        Matcher fullDate = FULL_DATE.matcher(value);
+        return fullDate.matches() ? toLocalDate(fullDate) : null;
+    }
+
+    private static List<LabelMatch> activityLabels(String field) {
+        List<LabelMatch> labels = new ArrayList<>();
+        Matcher dateLabel = DATE_LABEL.matcher(field);
+        while (dateLabel.find()) {
+            final int labelStart = dateLabel.start();
+            boolean sourceLabel = SOURCE_MARKERS.stream().anyMatch(pattern ->
+                    pattern.matcher(field).results().anyMatch(match -> match.start() <= labelStart && match.end() > labelStart));
+            if (!sourceLabel) {
+                ActivityDateKind kind = dateLabel.group("time") == null
+                        ? ActivityDateKind.LABEL : ActivityDateKind.DATE_MENTION;
+                labels.add(new LabelMatch(kind, dateLabel.start(), dateLabel.end()));
+            }
+        }
+        for (Pattern pattern : DEADLINE_MARKERS) {
+            Matcher deadline = pattern.matcher(field);
+            while (deadline.find()) {
+                labels.add(new LabelMatch(ActivityDateKind.DEADLINE, deadline.start(), deadline.end()));
+            }
+        }
+        labels.sort(Comparator.comparingInt(LabelMatch::start).thenComparing(Comparator.comparingInt(LabelMatch::end).reversed()));
+        List<LabelMatch> distinct = new ArrayList<>();
+        for (LabelMatch label : labels) {
+            if (distinct.isEmpty() || label.start() >= distinct.get(distinct.size() - 1).end()) {
+                distinct.add(label);
+            }
+        }
+        return distinct;
+    }
+
+    private static int firstSourceMarker(String value) {
+        int end = value.length();
+        for (Pattern marker : SOURCE_MARKERS) {
+            Matcher match = marker.matcher(value);
+            if (match.find()) {
+                end = Math.min(end, match.start());
+            }
+        }
+        return end;
+    }
+
+    private static DateMatch findActivityDate(String value, int limit) {
+        Matcher boundary = SENTENCE_BOUNDARY.matcher(value);
+        int bound = boundary.find() ? Math.min(limit, boundary.start()) : limit;
+        List<DateMatch> intervals = intervalMatches(value).stream()
+                .filter(match -> match.end() <= bound)
+                .toList();
+        if (intervals.size() > 1) {
+            return null;
+        }
+        DateMatch match = intervals.isEmpty() ? null : intervals.get(0);
+        Matcher dates = FULL_DATE.matcher(value);
+        while (dates.find() && dates.end() <= bound) {
+            if (match != null && dates.start() >= match.start() && dates.end() <= match.end()) {
+                continue;
+            }
+            LocalDate parsed = toLocalDate(dates);
+            if (parsed == null || dates.end() < value.length() && value.charAt(dates.end()) == '/') {
+                continue;
+            }
+            if (match != null) {
+                return null;
+            }
+            match = new DateMatch(parsed, dates.start(), dates.end());
+        }
+        return match;
+    }
+
+    private static List<DateMatch> intervalMatches(String value) {
+        List<DateMatch> matches = new ArrayList<>();
+        for (Pattern pattern : ENGLISH_INTERVALS) {
+            Matcher matcher = pattern.matcher(value);
+            while (matcher.find()) {
+                boolean multiSegment = pattern == ENGLISH_INTERVALS.get(0);
+                String lastMonth = matcher.group("month");
+                if (lastMonth == null) {
+                    lastMonth = matcher.group("firstMonth");
+                }
+                String firstMonth = matcher.group("firstMonth");
+                int month = monthOf(lastMonth.replace(".", ""));
+                int startMonth = firstMonth == null ? month : monthOf(firstMonth.replace(".", ""));
+                LocalDate date = intervalEnd(matcher, startMonth, month, false, multiSegment);
+                matches.add(new DateMatch(date, matcher.start(), matcher.end()));
+            }
+        }
+        Matcher chinese = CHINESE_INTERVAL.matcher(value);
+        while (chinese.find()) {
+            int month = Integer.parseInt(chinese.group("month"));
+            matches.add(new DateMatch(intervalEnd(chinese, month, month, true, true), chinese.start(), chinese.end()));
+        }
+        Matcher pair = ENGLISH_DAY_LIST.matcher(value);
+        while (pair.find()) {
+            int month = monthOf(pair.group("month").replace(".", ""));
+            matches.add(new DateMatch(intervalEnd(pair, month, month, true, false), pair.start(), pair.end()));
+        }
+        return matches;
+    }
+
+    private static LocalDate intervalEnd(Matcher matcher, int startMonth, int endMonth,
+                                         boolean sharedYear, boolean multiSegment) {
+        int year = Integer.parseInt(matcher.group("year"));
+        int first = Integer.parseInt(matcher.group("first"));
+        int last = Integer.parseInt(matcher.group("last"));
+        try {
+            LocalDate end = LocalDate.of(year, endMonth, last);
+            String firstYear = sharedYear ? matcher.group("year") : matcher.group("firstYear");
+            boolean reversed = firstYear == null
+                    ? first < 1 || first > Month.of(startMonth).maxLength() || startMonth == endMonth && first > last
+                    : LocalDate.of(Integer.parseInt(firstYear), startMonth, first).isAfter(end);
+            if (multiSegment && matcher.group("firstEnd") != null) {
+                int firstEnd = Integer.parseInt(matcher.group("firstEnd"));
+                int lastStart = Integer.parseInt(matcher.group("lastStart"));
+                reversed |= firstEnd < first || firstEnd >= lastStart || lastStart > last;
+            }
+            return reversed ? null : end;
+        } catch (DateTimeException invalid) {
+            return null;
+        }
     }
 
     /**
@@ -170,18 +722,19 @@ public final class ChunkDateFacts {
         return null;
     }
 
-    /** 中文后缀式截止：日期即截止日，历法无效则不产出 */
-    private static Optional<LocalDate> suffixDeadline(String content) {
-        Matcher m = SUFFIX_DEADLINE.matcher(content);
-        if (!m.find()) {
-            return Optional.empty();
+    private static LocalDate suffixDeadline(String content) {
+        Matcher suffix = SUFFIX_DEADLINE.matcher(content);
+        while (suffix.find()) {
+            if (suffix.end() == content.length()) {
+                try {
+                    return LocalDate.of(Integer.parseInt(suffix.group(1)), Integer.parseInt(suffix.group(2)),
+                            Integer.parseInt(suffix.group(3)));
+                } catch (DateTimeException invalid) {
+                    return null;
+                }
+            }
         }
-        try {
-            return Optional.of(LocalDate.of(
-                    Integer.parseInt(m.group(1)), Integer.parseInt(m.group(2)), Integer.parseInt(m.group(3))));
-        } catch (Exception e) {
-            return Optional.empty();
-        }
+        return null;
     }
 
     /** 按文法分支还原日期；无效历法（如 2 月 30 日）返回 null 由调用方继续找下一匹配 */
@@ -212,7 +765,7 @@ public final class ChunkDateFacts {
     }
 
     private static int monthOf(String token) {
-        return MONTH_INDEX.get(token.toLowerCase());
+        return MONTH_INDEX.get(token.toLowerCase(Locale.ROOT));
     }
 
     private static Map<String, Integer> buildMonthIndex() {

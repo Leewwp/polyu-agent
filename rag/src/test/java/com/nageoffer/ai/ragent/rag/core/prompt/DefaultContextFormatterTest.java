@@ -279,6 +279,170 @@ class DefaultContextFormatterTest {
     // ==================== as-of 日期事实注入（#413）====================
 
     @Test
+    void oldDatesCannotSetStatusForADocumentWithSeparateActivities() {
+        var oldChunk = chunk("a", """
+                ### Workshop A (Application period: 4 Aug - 6 Oct 2026)
+                ### Workshop B - Deadline: 4 Sep 2026
+                """, "doc", "Workshops", 0, 0.9f, "2026-08-01", "2026-09-04");
+
+        String result = formatter(true).formatKbContext(List.of(), Set.of(), List.of(oldChunk), 100);
+
+        assertFalse(result.contains("〔日期事实〕"), result);
+        assertTrue(result.contains("data-ragent-date=\"2026-08-01\""), result);
+        assertTrue(result.contains("Deadline: 4 Sep 2026"), result);
+        assertTrue(result.contains("4 Aug - 6 Oct 2026"), result);
+    }
+
+    @Test
+    void uncertainChineseDeadlineFieldNeedsNoColonToInvalidateOldMetadata() {
+        var oldChunk = chunk("a", """
+                校园工作坊
+                发布日期：2026年10月1日
+                报名截止日期待定
+                """, "doc", "Workshop", 0, 0.9f, "2026-10-01", "2026-10-15");
+
+        String result = formatter(true).formatKbContext(List.of(), Set.of(), List.of(oldChunk), 100);
+
+        assertTrue(result.contains("data-ragent-date=\"2026-10-01\""), result);
+        assertFalse(result.contains("〔日期事实〕"), result);
+    }
+
+    @Test
+    void deadlineForAnAudienceDoesNotSetTheWholeBlockStatus() {
+        var oldChunk = chunk("a", """
+                ## Campus Workshop
+                Application deadline for local students: 15 October 2026.
+                """, "doc", "Workshop", 0, 0.9f, null, "2026-10-15");
+
+        String result = formatter(true).formatKbContext(List.of(), Set.of(), List.of(oldChunk), 100);
+
+        assertTrue(result.contains("data-ragent-date=\"日期未知\""), result);
+        assertFalse(result.contains("〔日期事实〕"), result);
+    }
+
+    @Test
+    void aTrailingDeadlineQualifierAlsoSuppressesAStoredDeadline() {
+        var oldChunk = chunk("a", """
+                ## Campus Workshop
+                Application deadline is 15 October 2026 for returning applicants.
+                """, "doc", "Workshop", 0, 0.9f, "2026-10-01", "2026-10-15");
+
+        String result = formatter(true).formatKbContext(List.of(), Set.of(), List.of(oldChunk), 100);
+
+        assertTrue(result.contains("data-ragent-date=\"2026-10-01\""), result);
+        assertFalse(result.contains("截止日期 2026-10-15"), result);
+    }
+
+    @Test
+    void pendingDatesInvalidateAnOldDeadlineWithoutLosingThePublicationDate() {
+        var chunk = chunk("a", """
+                ## Seminar
+                Published on 1 October 2026
+                Dates: to be announced.
+                """, "doc", "Topics", 0, 0.9f, "2026-10-01", "2026-10-15");
+
+        String result = formatter(true).formatKbContext(List.of(), Set.of(), List.of(chunk), 100);
+
+        assertTrue(result.contains("data-ragent-date=\"2026-10-01\""), result);
+        assertFalse(result.contains("〔日期事实〕"), result);
+    }
+
+    @Test
+    void anExplicitDeadlineWithoutADateInvalidatesAStoredDeadline() {
+        var oldChunk = chunk("a", """
+                校园工作坊
+                发布日期：2026年10月1日
+                报名截止日期：等待主办方通知
+                """, "doc", "Workshop", 0, 0.9f, "2026-10-01", "2026-10-15");
+
+        String result = formatter(true).formatKbContext(List.of(), Set.of(), List.of(oldChunk), 100);
+
+        assertTrue(result.contains("data-ragent-date=\"2026-10-01\""), result);
+        assertFalse(result.contains("〔日期事实〕"), result);
+    }
+
+    @Test
+    void groupWithoutAStoredDeadlineCanStillDescribeThePublicationDate() {
+        var published = chunk("a", """
+                ## Activities
+                ### Seminar
+                Application deadline: 15 October 2026.
+                ### Volunteer Induction
+                Application deadline: check with the organizer.
+                """, "doc", "Topics", 0, 0.9f, "2026-10-01", null);
+
+        String result = formatter(true).formatKbContext(List.of(), Set.of(), List.of(published), 100);
+
+        assertTrue(result.contains("〔日期事实〕资料日期 2026-10-01"), result);
+        assertFalse(result.contains("截止日期 2026-10-15"), result);
+    }
+
+    @Test
+    void siblingActivityWithOnlyAnOrdinaryDatePreventsAnOverallDeadline() {
+        var first = chunk("a", """
+                ## Seminar
+                Application deadline: 15 October 2026
+                """, "doc", "Topics", 0, 0.9f, null, "2026-10-15");
+        for (String body : List.of("The induction is scheduled for 31 October 2026.", "Venue details will follow.")) {
+            var second = chunk("b", "## Volunteer Induction\n" + body, "doc", "Topics", 1, 0.8f);
+
+            String result = formatter(true).formatKbContext(List.of(), Set.of(), List.of(first, second), 100);
+
+            assertTrue(result.contains("data-ragent-date=\"日期未知\""), result);
+            assertFalse(result.contains("〔日期事实〕"), result);
+        }
+    }
+
+    @Test
+    void oldMetadataFromTheNextFieldCannotSetTheDeadline() {
+        var oldChunk = chunk("a", """
+                | Application deadline | Updated on 4 September 2026 |
+                """, "doc", "Applications", 0, 0.9f, null, "2026-09-04");
+
+        String result = formatter(true).formatKbContext(List.of(), Set.of(), List.of(oldChunk), 100);
+
+        assertFalse(result.contains("〔日期事实〕"), result);
+        assertTrue(result.contains("data-ragent-date=\"日期未知\""), result);
+    }
+
+    @Test
+    void newlyExtractableActivityDateRequiresDateMetadataForStatusLine() {
+        var unannotated = chunk("a", "Event Date: 28 October 2026", "doc", "Workshop", 0, 0.9f);
+
+        String result = formatter(true).formatKbContext(List.of(), Set.of(), List.of(unannotated), 100);
+
+        assertFalse(result.contains("〔日期事实〕"), result);
+        assertTrue(result.contains("data-ragent-date=\"日期未知\""), result);
+    }
+
+    @Test
+    void storedDeadlineDoesNotCoverAnUnannotatedActivityInAnotherChunk() {
+        var unannotated = chunk("a", "Workshop A Date: 14 September 2026", "doc", "Workshops", 0, 0.9f);
+        var annotated = chunk("b", "Workshop B deadline: 14 September 2026", "doc", "Workshops", 1, 0.8f,
+                null, "2026-09-14");
+
+        String result = formatter(true).formatKbContext(List.of(), Set.of(), List.of(unannotated, annotated), 100);
+
+        assertFalse(result.contains("〔日期事实〕"), result);
+        assertTrue(result.contains("data-ragent-date=\"日期未知\""), result);
+    }
+
+    @Test
+    void ambiguousChunkSuppressesStatusFromAnotherChunkOfItsDocument() {
+        var oldChunk = chunk("a", """
+                Event A Date: To be confirmed
+                Event B Date: 12 June 2026
+                """, "doc", "Workshops", 0, 0.9f);
+        var datedChunk = chunk("b", "Event C deadline: 4 September 2026", "doc", "Workshops", 1, 0.8f,
+                null, "2026-09-04");
+
+        String result = formatter(true).formatKbContext(List.of(), Set.of(), List.of(oldChunk, datedChunk), 100);
+
+        assertFalse(result.contains("〔日期事实〕"), result);
+        assertTrue(result.contains("data-ragent-date=\"日期未知\""), result);
+    }
+
+    @Test
     void expiredDeadlineCarriesExpiredFactLine() {
         // 截止日已过：块首注入〔日期事实〕行=已过期+截至声明；截止日期回落进日期标记（该组无发布日期）
         List<RetrievedChunk> chunks = List.of(

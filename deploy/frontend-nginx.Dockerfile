@@ -19,7 +19,9 @@ FROM nginx:1.31-alpine
 LABEL org.opencontainers.image.source=https://github.com/Leewwp/polyu-agent
 
 ENV TZ=Asia/Shanghai
-RUN rm -f /etc/nginx/conf.d/default.conf
+RUN rm -f /etc/nginx/conf.d/default.conf \
+    && sed -i -E 's@(^[[:space:]]*application/javascript[[:space:]]+)js;$@\1js mjs;@' /etc/nginx/mime.types \
+    && grep -Eq '^[[:space:]]*(application|text)/javascript[[:space:]]+([^;]*[[:space:]])?mjs([[:space:]]|;)' /etc/nginx/mime.types
 COPY deploy/nginx/polyu-http.conf /etc/nginx/conf.d/polyu-http.conf
 COPY deploy/nginx/polyu-tls.conf /etc/nginx/conf.d/polyu-tls.conf
 COPY --from=build /app/dist /usr/share/nginx/html

@@ -18,9 +18,10 @@
 package com.nageoffer.ai.ragent.infra.model;
 
 import com.nageoffer.ai.ragent.infra.config.AIModelProperties;
-import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
+import java.time.Clock;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -31,14 +32,24 @@ import java.util.concurrent.atomic.AtomicReference;
  * 用于管理和跟踪各个 AI 模型的健康状况，实现断路器模式
  */
 @Component
-@RequiredArgsConstructor
 public class ModelHealthStore {
 
     private final AIModelProperties properties;
+    private final Clock clock;
 
     private final Map<String, ModelHealth> healthById = new ConcurrentHashMap<>();
 
     private final AtomicLong probeTokenSeq = new AtomicLong();
+
+    @Autowired
+    public ModelHealthStore(AIModelProperties properties) {
+        this(properties, Clock.systemUTC());
+    }
+
+    ModelHealthStore(AIModelProperties properties, Clock clock) {
+        this.properties = properties;
+        this.clock = clock;
+    }
 
     /**
      * 模型调用许可，halfOpenToken 为 0 时不持有半开探测名额
@@ -51,7 +62,7 @@ public class ModelHealthStore {
         if (health == null) {
             return false;
         }
-        if (health.state == State.OPEN && health.openUntil > System.currentTimeMillis()) {
+        if (health.state == State.OPEN && health.openUntil > clock.millis()) {
             return true;
         }
         return health.state == State.HALF_OPEN && health.halfOpenInFlight;
@@ -64,7 +75,7 @@ public class ModelHealthStore {
         if (id == null) {
             return null;
         }
-        long now = System.currentTimeMillis();
+        long now = clock.millis();
         AtomicReference<CallPermit> granted = new AtomicReference<>();
         healthById.compute(id, (k, v) -> {
             if (v == null) {
@@ -115,7 +126,7 @@ public class ModelHealthStore {
         if (id == null) {
             return;
         }
-        long now = System.currentTimeMillis();
+        long now = clock.millis();
         healthById.compute(id, (k, v) -> {
             if (v == null) {
                 v = new ModelHealth();
