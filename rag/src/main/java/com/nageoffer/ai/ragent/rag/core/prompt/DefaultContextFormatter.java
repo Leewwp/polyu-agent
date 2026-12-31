@@ -20,6 +20,7 @@ package com.nageoffer.ai.ragent.rag.core.prompt;
 import com.nageoffer.ai.ragent.rag.core.prompt.PromptFenceSanitizer;
 import cn.hutool.core.collection.CollUtil;
 import cn.hutool.core.util.StrUtil;
+import com.nageoffer.ai.ragent.core.chunk.dates.ChunkDateFacts;
 import com.nageoffer.ai.ragent.framework.convention.RetrievedChunk;
 import com.nageoffer.ai.ragent.framework.convention.RetrievedChunkKey;
 import com.nageoffer.ai.ragent.rag.config.RAGConfigProperties;
@@ -208,7 +209,8 @@ public class DefaultContextFormatter implements ContextFormatter {
      * #413 as-of：开关开启时带日期证据在块首注入〔日期事实〕行——状态由 {@link AsOfFacts} 按
      * 注入的基准日确定性算好（已过期/进行中/未开始+截至声明），模型只做语言表达、不做日期推断；
      * 无日期证据维持「日期未知」降级、不注入事实行；组级日期事实歧义时同样不注入
-     * （守卫口径见 {@link #renderAsOfFact}，宁缺事实行、不产虚构判定）
+     * （守卫口径见 {@link #renderAsOfFact}）。块内活动日期归属歧义或与读回截止日期不一致，
+     * 同时禁用活动日期展示回落与状态行。
      */
     private String renderDocBlock(List<RetrievedChunk> group) {
         List<RetrievedChunk> ordered = group.stream()
@@ -218,9 +220,10 @@ public class DefaultContextFormatter implements ContextFormatter {
 
         String chunks = joinDocBody(ordered);
         boolean asofEnabled = Boolean.TRUE.equals(ragConfigProperties.getAsofEnabled());
-        String date = sanitizeAttribute(resolveDateMarker(group, asofEnabled));
+        boolean conflictingActivityDates = asofEnabled && hasConflictingActivityDates(group);
+        String date = sanitizeAttribute(resolveDateMarker(group, asofEnabled && !conflictingActivityDates));
         String docId = sanitizeAttribute(resolveDocId(group));
-        String asofFact = asofEnabled ? renderAsOfFact(group) : "";
+        String asofFact = asofEnabled && !conflictingActivityDates ? renderAsOfFact(group) : "";
         if (StrUtil.isNotBlank(docId)) {
             return templateLoader.renderSection(CONTEXT_FORMAT_PATH, "kb-doc-block", Map.of(
                     "date", date,
@@ -234,6 +237,28 @@ public class DefaultContextFormatter implements ContextFormatter {
                 "asof_fact", asofFact,
                 "chunks", chunks
         ));
+    }
+
+    private boolean hasConflictingActivityDates(List<RetrievedChunk> group) {
+        LocalDate storedEnd = parseDate(firstNonBlank(group, RetrievedChunk::getActivityEndDate));
+        if (storedEnd == null) {
+            return false;
+        }
+        String datedText = null;
+        for (RetrievedChunk chunk : group) {
+            String text = chunk.getText();
+            ChunkDateFacts.ActivityDate activityDate = ChunkDateFacts.activityDate(text);
+            if (activityDate.conflictsWith(storedEnd)) {
+                return true;
+            }
+            if (activityDate.endDate() != null) {
+                if (datedText != null && !datedText.equals(text)) {
+                    return true;
+                }
+                datedText = text;
+            }
+        }
+        return false;
     }
 
     /**
