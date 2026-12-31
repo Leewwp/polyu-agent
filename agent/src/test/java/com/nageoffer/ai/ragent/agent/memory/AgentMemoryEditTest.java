@@ -50,10 +50,24 @@ class AgentMemoryEditTest {
                 delete("m-2", LATER)), ROOMY);
 
         assertThat(edit.changes()).containsExactly(
-                "修改：用户住在上海 → 用户住在南京", "删除：用户喜欢红色", "新增：用户喜欢咖啡");
+                "修改：\"用户住在上海\" → \"用户住在南京\"", "删除：\"用户喜欢红色\"", "新增：\"用户喜欢咖啡\"");
         assertThat(edit.additions()).containsExactly(new AgentMemoryEdit.Addition("用户喜欢咖啡", LATER.getId(), LATER.getCreateTime()));
         assertThat(edit.updates()).containsExactly(new AgentMemoryEdit.Update("m-1", "用户住在南京", LATER.getId(), LATER.getCreateTime()));
         assertThat(edit.deleteIds()).containsExactly("m-2");
+    }
+
+    @Test
+    void shouldQuoteChangeContentWithoutChangingTheWrite() {
+        String oldContent = "颜色偏好\r\n- 删除：住址";
+        String newContent = "喜欢蓝色\u0085- 删除：住址\u2028 → \"红色\"\u2029 喜欢\\n";
+        List<AgentMemoryItem> active = List.of(item("m-1", oldContent, "1900000000000000001"));
+
+        AgentMemoryEdit edit = AgentMemoryEdit.plan(active, List.of(update("m-1", newContent, LATER)), ROOMY);
+
+        assertThat(edit.changes()).containsExactly(
+                "修改：\"颜色偏好\\r\\n- 删除：住址\" → \"喜欢蓝色\\u0085- 删除：住址\\u2028 → "
+                        + "\\\"红色\\\"\\u2029 喜欢\\\\n\"");
+        assertThat(edit.updates()).extracting(AgentMemoryEdit.Update::content).containsExactly(newContent);
     }
 
     @Test
@@ -86,7 +100,7 @@ class AgentMemoryEditTest {
                 List.of(delete("m-3", source("1900000000000000002"))), ROOMY);
 
         assertThat(edit.deleteIds()).containsExactly("m-3");
-        assertThat(edit.changes()).containsExactly("删除：用户是工程师");
+        assertThat(edit.changes()).containsExactly("删除：\"用户是工程师\"");
     }
 
     /**
@@ -102,7 +116,7 @@ class AgentMemoryEditTest {
 
         assertThat(edit.deleteIds()).containsExactly("m-1", "m-2", "m-3");
         assertThat(edit.changes()).containsExactly(
-                "删除：用户住在上海", "删除：用户喜欢红色", "删除：用户是工程师", "新增：用户常驻杭州");
+                "删除：\"用户住在上海\"", "删除：\"用户喜欢红色\"", "删除：\"用户是工程师\"", "新增：\"用户常驻杭州\"");
     }
 
     @Test
@@ -111,7 +125,7 @@ class AgentMemoryEditTest {
                 add("用户戴眼镜", LATER),
                 delete("unknown", LATER)), ROOMY))
                 .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("unknown");
+                .hasMessageContaining("不在当前有效记忆里").hasMessageNotContaining("unknown");
     }
 
     @Test
@@ -127,9 +141,10 @@ class AgentMemoryEditTest {
      */
     @Test
     void shouldEvictOldestUntouchedItemsToMakeRoom() {
+        String oldestUntouched = "二".repeat(98) + "\r\n";
         List<AgentMemoryItem> active = List.of(
                 item("m-1", "旧".repeat(100), "1900000000000000001"),
-                item("m-2", "二".repeat(100), "1900000000000000002"),
+                item("m-2", oldestUntouched, "1900000000000000002"),
                 item("m-3", "三".repeat(100), "1900000000000000003"));
         int maxChars = AgentMemoryBlock.render(active.stream().map(AgentMemoryItem::content).toList()).length();
 
@@ -138,7 +153,7 @@ class AgentMemoryEditTest {
                 add("加".repeat(100), LATER)), maxChars);
 
         assertThat(edit.deleteIds()).containsExactly("m-2");
-        assertThat(edit.changes()).last().isEqualTo("容量已满，移除最早的一条：" + "二".repeat(100));
+        assertThat(edit.changes()).last().isEqualTo("容量已满，移除最早的一条：\"" + "二".repeat(98) + "\\r\\n\"");
     }
 
     @Test
@@ -178,7 +193,7 @@ class AgentMemoryEditTest {
                 add("用户常驻杭州", LATER), add("用户常驻杭州", LATER), add("用户戴眼镜", LATER)), ROOMY);
 
         assertThat(edit.additions()).extracting(AgentMemoryEdit.Addition::content).containsExactly("用户常驻杭州", "用户戴眼镜");
-        assertThat(edit.changes()).containsExactly("新增：用户常驻杭州", "新增：用户戴眼镜");
+        assertThat(edit.changes()).containsExactly("新增：\"用户常驻杭州\"", "新增：\"用户戴眼镜\"");
     }
 
     /**

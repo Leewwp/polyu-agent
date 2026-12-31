@@ -52,6 +52,14 @@ public record AgentMemoryOutcome(Status status, List<String> changes, String exp
          */
         COMMITTED,
 
+        NEEDS_CONFIRMATION,
+
+        NEEDS_PASSAGE_SELECTION,
+
+        NEEDS_UPDATE_REVIEW,
+
+        PROTECTED,
+
         /**
          * 读取、模型调用或解析失败，决策不合执行要求被整批拒绝，或后台提交时游标已被推过，确认什么都没写
          */

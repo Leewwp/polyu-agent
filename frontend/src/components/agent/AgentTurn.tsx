@@ -108,6 +108,7 @@ interface AgentTurnItemProps {
    * messageId/status 推断，恒不出现。
    */
   showAnswerActions?: boolean;
+  userAction?: React.ReactNode;
 }
 
 /**
@@ -157,7 +158,7 @@ function AnswerTurnFooter({ anchor }: { anchor: AgentMessage }) {
 }
 
 /** 一轮用户↔助手收进一张卡：轮次头 + 各通道轨迹行 示波器时间轴在卡内贯穿 */
-export function AgentTurnItem({ turn, note, showAnswerActions = false }: AgentTurnItemProps) {
+export function AgentTurnItem({ turn, note, showAnswerActions = false, userAction }: AgentTurnItemProps) {
   const rows = buildTimelineRows(turn);
   const isMobile = useIsMobile();
   const streaming = turn.assistants.some((assistant) => assistant.status === "streaming");
@@ -181,7 +182,10 @@ export function AgentTurnItem({ turn, note, showAnswerActions = false }: AgentTu
         </span>
       </header>
       {rows.map((row, i) => (
-        <TraceRowItem key={row.key} row={row} showTs={i > 0} />
+        <React.Fragment key={row.key}>
+          <TraceRowItem row={row} showTs={i > 0} />
+          {row.channel === "user" && userAction && <div className="flex justify-end px-4 pb-2">{userAction}</div>}
+        </React.Fragment>
       ))}
       {showAnswerActions && answerAnchor ? <AnswerTurnFooter anchor={answerAnchor} /> : null}
     </section>

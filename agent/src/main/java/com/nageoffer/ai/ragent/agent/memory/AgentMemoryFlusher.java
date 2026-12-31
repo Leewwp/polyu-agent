@@ -25,6 +25,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RLock;
 import org.springframework.stereotype.Component;
 
+import java.util.HashSet;
 import java.util.List;
 
 /**
@@ -54,6 +55,10 @@ public class AgentMemoryFlusher {
     private final AgentMemoryProperties memoryProperties;
 
     public AgentMemoryOutcome flush(String userId, String requestMessageId) {
+        return flush(userId, null, requestMessageId);
+    }
+
+    public AgentMemoryOutcome flush(String userId, String conversationId, String requestMessageId) {
         if (!memoryProperties.isLongTermEnabled()) {
             return AgentMemoryOutcome.of(Status.DISABLED);
         }
@@ -62,10 +67,62 @@ public class AgentMemoryFlusher {
             return AgentMemoryOutcome.of(Status.BUSY);
         }
         try {
-            return flushLocked(userId, requestMessageId);
+            return flushLocked(userId, conversationId, requestMessageId);
         } finally {
             memoryLock.release(lock, userId);
         }
+    }
+
+    public AgentMemoryForget.View pendingForget(String userId, String conversationId, boolean reveal) {
+        return pendingForget(userId, conversationId, reveal, null);
+    }
+
+    public AgentMemoryForget.View pendingForget(String userId, String conversationId, boolean reveal, String revealSource) {
+        return pendingForget(userId, conversationId, reveal, revealSource, null);
+    }
+
+    public AgentMemoryForget.View pendingForget(String userId, String conversationId, boolean reveal,
+                                                String revealSource, String revealUpdate) {
+        if (!forgetConfirmationEnabled()) {
+            return new AgentMemoryForget.View(false, List.of(), List.of(), List.of(), List.of(), List.of(), null, null, List.of());
+        }
+        return memoryRepository.pendingForget(userId, conversationId, reveal, revealSource, revealUpdate);
+    }
+
+    public AgentMemoryForget.Status resolveForget(String userId, AgentMemoryForget.Request request) {
+        if (!forgetConfirmationEnabled()) {
+            return AgentMemoryForget.Status.NOT_PENDING;
+        }
+        var ids = new HashSet<String>();
+        boolean valid = switch (request.action()) {
+            case FORGET -> request.selection() == null && !request.targets().isEmpty()
+                    && request.targets().stream().allMatch(target -> ids.add(target.id()));
+            case REMEMBER -> request.targets().isEmpty() && request.selection() != null
+                    && request.selection().hasOffsets();
+            case REPLACE -> request.targets().size() == 1 && request.selection() != null
+                    && request.selection().hasOffsets();
+            case REQUEST_FORGET -> request.targets().isEmpty() && request.selection() == null;
+            case REOPEN_WRITE -> request.targets().isEmpty() && request.selection() != null
+                    && request.selection().start() == null && request.selection().end() == null;
+            case DECLINE -> request.targets().isEmpty() && (request.selection() == null
+                    || (request.selection().start() == null && request.selection().end() == null));
+        };
+        if (!valid) {
+            return AgentMemoryForget.Status.INVALID_SELECTION;
+        }
+        RLock lock = memoryLock.tryAcquire(userId);
+        if (lock == null) {
+            return AgentMemoryForget.Status.BUSY;
+        }
+        try {
+            return memoryRepository.resolveForget(userId, request);
+        } finally {
+            memoryLock.release(lock, userId);
+        }
+    }
+
+    private boolean forgetConfirmationEnabled() {
+        return memoryProperties.isLongTermEnabled() && memoryProperties.isForgetConfirmationEnabled();
     }
 
     /**
@@ -81,14 +138,49 @@ public class AgentMemoryFlusher {
     /**
      * 模型调用在事务外，事务只包提交那一下
      */
-    private AgentMemoryOutcome flushLocked(String userId, String requestMessageId) {
+    private AgentMemoryOutcome flushLocked(String userId, String conversationId, String requestMessageId) {
         AgentMemoryJudgement judgement;
         AgentMemoryEdit edit;
+        AgentMemoryReviewPlan review = null;
+        AgentMemoryRepository.ForgetProtection protection = null;
+        String consumedCursor = null;
         try {
             AgentMessageDO request = memoryRepository.loadUserMessage(userId, requestMessageId);
-            if (request == null) {
+            if (request == null || (conversationId != null && !conversationId.equals(request.getConversationId()))) {
                 log.warn("长期记忆主动整理找不到本轮请求, userId: {}, 消息: {}", userId, requestMessageId);
                 return AgentMemoryOutcome.of(Status.FAILED);
+            }
+            if (!forgetConfirmationEnabled() && memoryRepository.legacyWriteBlocked(userId)) {
+                return AgentMemoryOutcome.of(Status.PROTECTED);
+            }
+            if (forgetConfirmationEnabled()) {
+                String state = memoryRepository.memoryReviewStatus(userId, requestMessageId);
+                if (AgentMemoryRepository.PENDING.equals(state)) {
+                    return AgentMemoryOutcome.of(Status.NEEDS_CONFIRMATION);
+                }
+                if ((AgentMemoryRepository.HELD_ADD.equals(state) || AgentMemoryRepository.REOPENED_ADD.equals(state))
+                        && memoryRepository.pendingForget(userId, request.getConversationId(), false, requestMessageId, null).source() != null) {
+                    return AgentMemoryOutcome.of(Status.NEEDS_PASSAGE_SELECTION);
+                }
+                if ((AgentMemoryRepository.HELD_REPLACE.equals(state) || AgentMemoryRepository.REOPENED_REPLACE.equals(state)
+                        || AgentMemoryRepository.HELD_CONFLICT.equals(state))
+                        && memoryRepository.pendingForget(userId, request.getConversationId(), false, null, requestMessageId).source() != null) {
+                    return AgentMemoryOutcome.of(Status.NEEDS_UPDATE_REVIEW);
+                }
+                if (AgentMemoryRepository.EXPIRED_ADD.equals(state)) {
+                    return AgentMemoryOutcome.of(Status.NEEDS_PASSAGE_SELECTION);
+                }
+                if (AgentMemoryRepository.EXPIRED_REPLACE.equals(state)) {
+                    return AgentMemoryOutcome.of(Status.NEEDS_UPDATE_REVIEW);
+                }
+                if (state != null) {
+                    return AgentMemoryOutcome.of(Status.FAILED);
+                }
+                protection = memoryRepository.forgetProtection(userId);
+                if (protection.boundary() != null) {
+                    var cursorRow = memoryRepository.loadCursor(userId);
+                    consumedCursor = cursorRow == null ? null : cursorRow.getLastMessageId();
+                }
             }
             List<AgentMessageDO> background = memoryRepository.loadRecentBefore(
                     userId, request.getConversationId(), request.getId(), BACKGROUND_MESSAGES);
@@ -96,24 +188,48 @@ public class AgentMemoryFlusher {
             List<AgentMessageDO> later = memoryRepository.loadUserMessagesAfter(userId, request.getId(), LATER_MESSAGES);
             List<AgentMemoryItem> active = memoryRepository.listActiveItems(userId);
             judgement = memoryJudge.judgeFlush(active, request, background, later);
-            edit = AgentMemoryEdit.plan(active, judgement.decisions(), memoryProperties.resolveMemoryMaxChars());
+            if (forgetConfirmationEnabled()) {
+                review = AgentMemoryReviewPlan.build(active, List.of(request), judgement,
+                        protection, consumedCursor, memoryProperties.resolveMemoryMaxChars());
+                edit = review.edit();
+            } else {
+                edit = AgentMemoryEdit.plan(active, judgement.decisions(), memoryProperties.resolveMemoryMaxChars());
+            }
         } catch (AgentMemoryCapacityException e) {
             log.warn("长期记忆本次新内容超出容量, 未提交, userId: {}, 渲染字符: {}, 上限: {}",
                     userId, e.getProjectedChars(), e.getMaxChars());
             return AgentMemoryOutcome.of(Status.CAPACITY_EXCEEDED);
         } catch (Exception e) {
-            log.warn("长期记忆主动整理读取、仲裁或决策校验失败, 未提交, userId: {}", userId, e);
+            log.warn("长期记忆主动整理读取、仲裁或决策校验失败, 未提交, userId: {}, 异常类型: {}", userId, e.getClass().getSimpleName());
             return AgentMemoryOutcome.of(Status.FAILED);
         }
 
-        if (!edit.isEmpty()) {
+        if (review == null || !edit.isEmpty() || !review.reviews().isEmpty()) {
             try {
-                memoryRepository.commitFlush(userId, edit);
+                if (review == null) {
+                    if (!memoryRepository.commitFlush(userId, edit)) {
+                        return AgentMemoryOutcome.of(Status.PROTECTED);
+                    }
+                } else if (!memoryRepository.commitReviewedFlush(userId, edit, review.reviews(), protection)) {
+                    return AgentMemoryOutcome.of(Status.BUSY);
+                }
             } catch (Exception e) {
                 // 事务内抛出通常已回滚，但提交那一刻出的错说不准，一律按无法确认如实报
-                log.error("长期记忆主动整理提交抛出异常, 是否已写入无法确认, userId: {}", userId, e);
+                log.error("长期记忆主动整理提交抛出异常, 是否已写入无法确认, userId: {}，异常类型: {}", userId, e.getClass().getSimpleName());
                 return AgentMemoryOutcome.of(Status.UNKNOWN);
             }
+        }
+        if (review != null && review.needsConfirmation()) {
+            return AgentMemoryOutcome.of(Status.NEEDS_CONFIRMATION);
+        }
+        if (review != null && review.needsPassageSelection()) {
+            return AgentMemoryOutcome.of(Status.NEEDS_PASSAGE_SELECTION);
+        }
+        if (review != null && review.needsUpdateReview()) {
+            return AgentMemoryOutcome.of(Status.NEEDS_UPDATE_REVIEW);
+        }
+        if (review != null && !review.reviews().isEmpty()) {
+            return AgentMemoryOutcome.of(Status.FAILED);
         }
         return AgentMemoryOutcome.committed(edit, judgement);
     }

@@ -30,5 +30,7 @@ public enum AgentMemorySourceType {
     /**
      * 轮次释放后的后台抽取
      */
-    BACKGROUND
+    BACKGROUND,
+
+    CONFIRMED
 }

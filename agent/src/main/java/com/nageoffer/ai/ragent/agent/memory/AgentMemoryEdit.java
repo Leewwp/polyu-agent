@@ -17,6 +17,8 @@
 
 package com.nageoffer.ai.ragent.agent.memory;
 
+import com.fasterxml.jackson.core.io.JsonStringEncoder;
+
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashSet;
@@ -51,6 +53,11 @@ public record AgentMemoryEdit(List<String> deleteIds,
      * 与目标或提交后已有条目完全相同（正文、来源消息、表达时间都一样）的改写和新增没有数据差异，不写也不进清单
      */
     static AgentMemoryEdit plan(List<AgentMemoryItem> active, List<AgentMemoryDecision> decisions, int maxChars) {
+        return plan(active, decisions, maxChars, Set.of());
+    }
+
+    static AgentMemoryEdit plan(List<AgentMemoryItem> active, List<AgentMemoryDecision> decisions, int maxChars,
+                                Set<String> protectedTargets) {
         Map<String, AgentMemoryItem> untouched = new LinkedHashMap<>();
         active.forEach(item -> untouched.put(item.id(), item));
         Set<String> targeted = new HashSet<>();
@@ -71,14 +78,14 @@ public record AgentMemoryEdit(List<String> deleteIds,
                     untouched.remove(old.id());
                     updates.add(new Update(old.id(), content, decision.sourceMessageId(), decision.expressedAt()));
                     if (!content.equals(old.content())) {
-                        changes.add("修改：" + old.content() + " → " + content);
+                        changes.add("修改：" + quoteContent(old.content()) + " → " + quoteContent(content));
                     }
                 }
                 case DELETE -> {
                     AgentMemoryItem old = requireTarget(untouched, targeted, decision.targetId());
                     untouched.remove(old.id());
                     deleteIds.add(old.id());
-                    changes.add("删除：" + old.content());
+                    changes.add("删除：" + quoteContent(old.content()));
                 }
             }
         }
@@ -94,7 +101,7 @@ public record AgentMemoryEdit(List<String> deleteIds,
             }
             newAdditions.add(addition);
             kept.add(new AgentMemoryItem(null, addition.content(), addition.sourceMessageId(), addition.expressedAt()));
-            changes.add("新增：" + addition.content());
+            changes.add("新增：" + quoteContent(addition.content()));
         }
 
         List<String> written = new ArrayList<>();
@@ -107,15 +114,27 @@ public record AgentMemoryEdit(List<String> deleteIds,
             if (chars <= maxChars) {
                 break;
             }
+            if (protectedTargets.contains(oldest.id())) {
+                continue;
+            }
             untouched.remove(oldest.id());
             deleteIds.add(oldest.id());
-            changes.add("容量已满，移除最早的一条：" + oldest.content());
+            changes.add("容量已满，移除最早的一条：" + quoteContent(oldest.content()));
             chars = renderedChars(untouched, written);
         }
         if (chars > maxChars) {
             throw new AgentMemoryCapacityException(chars, maxChars);
         }
         return new AgentMemoryEdit(deleteIds, updates, newAdditions, changes);
+    }
+
+    // 每段正文按单行字符串展示；JSON 转义之外也处理 Unicode 换行。
+    private static String quoteContent(String content) {
+        String quoted = new String(JsonStringEncoder.getInstance().quoteAsString(content))
+                .replace("\u0085", "\\u0085")
+                .replace("\u2028", "\\u2028")
+                .replace("\u2029", "\\u2029");
+        return "\"" + quoted + "\"";
     }
 
     boolean isEmpty() {
@@ -128,7 +147,7 @@ public record AgentMemoryEdit(List<String> deleteIds,
     private static AgentMemoryItem requireTarget(Map<String, AgentMemoryItem> untouched, Set<String> targeted, String targetId) {
         AgentMemoryItem target = untouched.get(targetId);
         if (target == null || !targeted.add(targetId)) {
-            throw new IllegalStateException("长期记忆决策指向的条目不在当前有效记忆里, 或同批被重复指向: " + targetId);
+            throw new IllegalStateException("长期记忆决策指向的条目不在当前有效记忆里, 或同批被重复指向");
         }
         return target;
     }

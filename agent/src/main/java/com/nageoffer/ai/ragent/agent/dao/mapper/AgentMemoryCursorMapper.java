@@ -19,6 +19,7 @@ package com.nageoffer.ai.ragent.agent.dao.mapper;
 
 import com.nageoffer.ai.ragent.agent.dao.entity.AgentMemoryCursorDO;
 import org.apache.ibatis.annotations.Insert;
+import org.apache.ibatis.annotations.Options;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
@@ -62,4 +63,22 @@ public interface AgentMemoryCursorMapper {
     int advance(@Param("userId") String userId,
                 @Param("expectedMessageId") String expectedMessageId,
                 @Param("nextMessageId") String nextMessageId);
+    @Select("""
+            SELECT forget_message_id FROM t_agent_memory_cursor WHERE user_id = #{userId}
+            """)
+    @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
+    String forgetBoundary(@Param("userId") String userId);
+
+    @Select("""
+            SELECT user_id FROM t_agent_memory_cursor WHERE user_id = #{userId} FOR UPDATE
+            """)
+    @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
+    String lockUser(@Param("userId") String userId);
+
+    @Update("""
+            UPDATE t_agent_memory_cursor SET forget_message_id = GREATEST(forget_message_id,
+                (SELECT MAX(id) FROM t_agent_message WHERE user_id = #{userId} AND role = 'user'))
+            WHERE user_id = #{userId}
+            """)
+    int advanceForgetBoundary(@Param("userId") String userId);
 }

@@ -94,6 +94,8 @@ public class AgentMemoryProperties {
      */
     private boolean longTermEnabled = true;
 
+    private boolean forgetConfirmationEnabled;
+
     /**
      * 允许清理的工具白名单；默认值须可变，绑定器直接 clear + addAll
      */

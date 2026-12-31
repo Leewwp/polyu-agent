@@ -61,7 +61,7 @@ public class AgentMemoryLearner {
         try {
             memoryRepository.ensureCursor(userId);
         } catch (Exception e) {
-            log.warn("长期记忆游标初始化失败, 本轮发言暂不进后台学习, userId: {}", userId, e);
+            log.warn("长期记忆游标初始化失败, 本轮发言暂不进后台学习, userId: {}，异常类型: {}", userId, e.getClass().getSimpleName());
         }
     }
 
@@ -91,7 +91,12 @@ public class AgentMemoryLearner {
         List<AgentMessageDO> messages;
         AgentMemoryJudgement judgement;
         AgentMemoryEdit edit;
+        AgentMemoryReviewPlan review = null;
+        AgentMemoryRepository.ForgetProtection protection = null;
         try {
+            if (!memoryProperties.isForgetConfirmationEnabled() && memoryRepository.legacyWriteBlocked(userId)) {
+                return AgentMemoryOutcome.of(Status.PROTECTED);
+            }
             AgentMemoryCursorDO cursorRow = memoryRepository.loadCursor(userId);
             // 游标只在聊天入口建；缺了说明入口那一下失败了，不拿当前最新一条去补界线
             if (cursorRow == null) {
@@ -103,34 +108,60 @@ public class AgentMemoryLearner {
             if (messages.isEmpty()) {
                 return AgentMemoryOutcome.of(Status.NOTHING_PENDING);
             }
-            if (messages.size() < memoryProperties.resolveExtractMinTurns()) {
+            if (memoryProperties.isForgetConfirmationEnabled()) {
+                protection = memoryRepository.forgetProtection(userId);
+            }
+            boolean hasProtectionWork = protection != null && (!protection.pending().isEmpty()
+                    || !AgentMemoryReviewPlan.after(messages.get(0).getId(), protection.boundary()));
+            if (messages.size() < memoryProperties.resolveExtractMinTurns() && !hasProtectionWork) {
                 return AgentMemoryOutcome.of(Status.BELOW_THRESHOLD);
             }
             List<AgentMemoryItem> active = memoryRepository.listActiveItems(userId);
-            List<AgentMessageDO> background = memoryRepository.loadBackground(userId, messages);
-            judgement = memoryJudge.judgeBackground(active, messages, background);
-            edit = AgentMemoryEdit.plan(active, judgement.decisions(), memoryProperties.resolveMemoryMaxChars());
+            List<AgentMessageDO> sources = messages;
+            if (memoryProperties.isForgetConfirmationEnabled()) {
+                sources = messages.stream()
+                        .filter(message -> memoryRepository.memoryReviewStatus(userId, message.getId()) == null)
+                        .toList();
+            }
+            if (sources.isEmpty()) {
+                judgement = new AgentMemoryJudgement(List.of(), "");
+            } else {
+                List<AgentMessageDO> background = memoryRepository.loadBackground(userId, sources);
+                judgement = memoryJudge.judgeBackground(active, sources, background);
+            }
+            if (memoryProperties.isForgetConfirmationEnabled()) {
+                review = AgentMemoryReviewPlan.build(active, sources, judgement, protection, cursor, memoryProperties.resolveMemoryMaxChars());
+                edit = review.edit();
+            } else {
+                edit = AgentMemoryEdit.plan(active, judgement.decisions(), memoryProperties.resolveMemoryMaxChars());
+            }
         } catch (AgentMemoryCapacityException e) {
             log.warn("长期记忆本批新内容超出容量, 未提交, userId: {}, 渲染字符: {}, 上限: {}",
                     userId, e.getProjectedChars(), e.getMaxChars());
             return AgentMemoryOutcome.of(Status.CAPACITY_EXCEEDED);
         } catch (Exception e) {
-            log.warn("长期记忆后台学习读取、仲裁或决策校验失败, 未提交, userId: {}", userId, e);
+            log.warn("长期记忆后台学习读取、仲裁或决策校验失败, 未提交, userId: {}, 异常类型: {}", userId, e.getClass().getSimpleName());
             return AgentMemoryOutcome.of(Status.FAILED);
         }
 
         String nextCursor = messages.get(messages.size() - 1).getId();
         try {
-            if (!memoryRepository.commitBackground(userId, cursor, nextCursor, edit)) {
+            boolean committed = review == null
+                    ? memoryRepository.commitBackground(userId, cursor, nextCursor, edit)
+                    : memoryRepository.commitReviewedBackground(userId, cursor, nextCursor, edit, review.reviews(), protection);
+            if (!committed) {
                 log.warn("长期记忆后台游标已被推过, 本批未提交, userId: {}, 读取时游标: {}", userId, cursor);
                 return AgentMemoryOutcome.of(Status.FAILED);
             }
         } catch (Exception e) {
-            log.error("长期记忆后台提交抛出异常, 是否已写入无法确认, userId: {}", userId, e);
+            log.error("长期记忆后台提交抛出异常, 是否已写入无法确认, userId: {}, 异常类型: {}", userId, e.getClass().getSimpleName());
             return AgentMemoryOutcome.of(Status.UNKNOWN);
         }
         log.info("长期记忆后台学习已提交, userId: {}, 本批: {}, 游标: {} -> {}, 内容变更: {}",
                 userId, messages.size(), cursor, nextCursor, edit.changes().size());
+        if (review != null && review.needsConfirmation()) {
+            return new AgentMemoryOutcome(Status.NEEDS_CONFIRMATION, edit.changes(), "");
+        }
         return AgentMemoryOutcome.committed(edit, judgement);
     }
 }

@@ -2,6 +2,7 @@ import * as React from "react";
 import { useNavigate, useParams } from "react-router-dom";
 
 import { AgentChatInput } from "@/components/agent/AgentChatInput";
+import { AgentMemoryForget } from "@/components/agent/AgentMemoryForget";
 import { AgentMessageList } from "@/components/agent/AgentMessageList";
 import { AgentShareDialog } from "@/components/agent/AgentShareDialog";
 import { FeedShell } from "@/components/feed/FeedShell";
@@ -10,6 +11,8 @@ import { SessionUnavailableCard } from "@/components/feed/SessionUnavailableCard
 import { useFeedLang } from "@/components/feed/feedLang";
 import { resolveDeepLinkPhase } from "@/lib/deepLinkGuard";
 import { useAgentChatStore } from "@/stores/agentChatStore";
+import type { AgentMessage } from "@/types/agent";
+import { useAuthStore } from "@/stores/authStore";
 
 /** 游客超限弹窗桥（agent 链配额 guard 拒绝→quotaError 态；语义同 workflow 链 ChatQuotaModal） */
 function AgentQuotaModal() {
@@ -39,6 +42,9 @@ export function AgentChatPage() {
     startNewChat
   } = useAgentChatStore();
   const [sessionsReady, setSessionsReady] = React.useState(false);
+  const accountId = useAuthStore((state) =>
+    state.isAuthenticated && !state.isGuest && state.user?.role !== "guest" ? state.user?.userId : undefined
+  );
 
   // #140 深链四态状态机（doc44 D-10，与 Workflow 链同语义同隐私 UX）：
   // S1 列表未可信=不判不存在+不启动目标加载+不显示旧正文；S2 列表失败=保 URL+
@@ -91,6 +97,30 @@ export function AgentChatPage() {
     }
   }, [phase, currentSessionId, navigate]);
 
+  function renderChat(
+    memoryPanel?: React.ReactNode,
+    renderUserAction?: (message: AgentMessage) => React.ReactNode
+  ) {
+    return (
+      <div className="agent-main h-full">
+        {sessionMatched ? (
+          <AgentMessageList
+            messages={messages}
+            isLoading={isLoading}
+            isStreaming={isStreaming}
+            sessionKey={currentSessionId}
+            showAnswerActions
+            renderUserAction={renderUserAction}
+          />
+        ) : <div className="agent-stream h-full" />}
+        <div>
+          {memoryPanel}
+          <AgentChatInput sessionId={sessionId} sessionReady={sessionReady} />
+        </div>
+      </div>
+    );
+  }
+
   // 换壳：外层 AgentLayout → FeedShell（fluid 聊天档）——RAGENT 品牌/nageoffer
   // GitHub 星钮随 AgentHeader 不再渲染；.agent-app 域加 agent-embedded（高度交给壳，
   // 100vh 外壳与 .agent-body 侧栏网格解除，侧栏由 FeedSidebar 承担）；
@@ -124,23 +154,18 @@ export function AgentChatPage() {
               navigate("/chat", { replace: true });
             }}
           />
-        ) : (
-          /* agent-main 网格两行：事件流占满 输入条贴底；S1/S2 与归属未换期间渲染加载态而非旧正文 */
-          <div className="agent-main h-full">
-            {sessionMatched ? (
-              <AgentMessageList
-                messages={messages}
-                isLoading={isLoading}
-                isStreaming={isStreaming}
-                sessionKey={currentSessionId}
-                showAnswerActions
-              />
-            ) : (
-              <div className="agent-stream h-full" />
-            )}
-            <AgentChatInput sessionId={sessionId} sessionReady={sessionReady} />
-          </div>
-        )}
+        ) : accountId && sessionId && sessionReady && currentSessionId === sessionId ? (
+          <AgentMemoryForget
+            key={JSON.stringify([accountId, sessionId])}
+            conversationId={sessionId}
+            messages={messages}
+            ownedSessionIds={sessions.map(({ id }) => id)}
+            isStreaming={isStreaming}
+            loadMessages={loadMessages}
+          >
+            {renderChat}
+          </AgentMemoryForget>
+        ) : renderChat()}
       </div>
       {/* #139 Scoped Share 弹窗（顶栏 full / 答案 turn 两入口共用；挂壳内随 FeedLang） */}
       <AgentShareDialog />

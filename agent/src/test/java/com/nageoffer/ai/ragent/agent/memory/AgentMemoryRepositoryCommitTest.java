@@ -39,6 +39,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 /**
@@ -55,13 +56,18 @@ class AgentMemoryRepositoryCommitTest {
     private AgentMemoryMapper memoryMapper;
     private AgentMemoryCursorMapper cursorMapper;
     private AgentMemoryRepository repository;
+    private AgentMemorySchema schema;
+    private AgentMessageMapper messages;
 
     @BeforeEach
     void setUp() {
         memoryMapper = mock(AgentMemoryMapper.class);
         cursorMapper = mock(AgentMemoryCursorMapper.class);
-        repository = new AgentMemoryRepository(memoryMapper, cursorMapper,
-                mock(AgentMessageMapper.class), new AgentMemoryProperties());
+        schema = mock(AgentMemorySchema.class);
+        messages = mock(AgentMessageMapper.class);
+        repository = new AgentMemoryRepository(memoryMapper, cursorMapper, messages, new AgentMemoryProperties(), schema);
+        when(cursorMapper.lockUser(USER_ID)).thenReturn(USER_ID);
+        when(schema.layoutForWrite()).thenReturn(AgentMemorySchema.Layout.LEGACY);
         when(cursorMapper.advance(USER_ID, CURSOR, NEXT)).thenReturn(1);
         when(memoryMapper.insert(any(AgentMemoryDO.class))).thenReturn(1);
     }
@@ -80,8 +86,9 @@ class AgentMemoryRepositoryCommitTest {
                 List.of(new AgentMemoryEdit.Update("m-1", "用户住在南京", SOURCE_ID, EXPRESSED_AT)),
                 List.of(new AgentMemoryEdit.Addition("用户喜欢咖啡", SOURCE_ID, EXPRESSED_AT))));
 
-        verifyNoInteractions(cursorMapper);
-        InOrder order = inOrder(memoryMapper);
+        InOrder order = inOrder(cursorMapper, memoryMapper);
+        order.verify(cursorMapper).lockUser(USER_ID);
+        verify(cursorMapper, never()).advance(USER_ID, CURSOR, NEXT);
         order.verify(memoryMapper).invalidate(USER_ID, "m-2");
         order.verify(memoryMapper).invalidate(USER_ID, "m-3");
         // 修改在原行上做，不插新行
@@ -107,7 +114,8 @@ class AgentMemoryRepositoryCommitTest {
                 edit(List.of("m-1"), List.of(), List.of(new AgentMemoryEdit.Addition("用户住在南京", SOURCE_ID, EXPRESSED_AT))));
 
         assertThat(committed).isFalse();
-        verifyNoInteractions(memoryMapper);
+        verify(memoryMapper).hasConfirmedMemory(USER_ID);
+        verifyNoMoreInteractions(memoryMapper);
     }
 
     @Test
@@ -137,6 +145,42 @@ class AgentMemoryRepositoryCommitTest {
                 List.of(new AgentMemoryEdit.Addition("用户戴眼镜", SOURCE_ID, EXPRESSED_AT)))))
                 .isInstanceOf(IllegalStateException.class);
         verify(memoryMapper, never()).insert(any(AgentMemoryDO.class));
+    }
+
+    @Test
+    void legacyFlushAndBackgroundPreserveProtectionRecordedAfterPlanning() {
+        assertThat(repository.legacyWriteBlocked(USER_ID)).isFalse();
+        when(schema.layoutForWrite()).thenReturn(AgentMemorySchema.Layout.READY);
+        when(messages.hasMemoryReview(USER_ID)).thenReturn(true);
+
+        var pendingEdit = edit(List.of("would-erase"), List.of(), List.of());
+        assertThat(repository.commitFlush(USER_ID, pendingEdit)).isFalse();
+        assertThat(repository.commitBackground(USER_ID, CURSOR, NEXT, pendingEdit)).isFalse();
+        verify(memoryMapper).hasConfirmedMemory(USER_ID);
+        verifyNoMoreInteractions(memoryMapper);
+        verify(cursorMapper, never()).advance(USER_ID, CURSOR, NEXT);
+    }
+
+    @Test
+    void legacyWritesPauseForConfirmedMemoryEvenWithoutOtherReviewData() {
+        when(memoryMapper.hasConfirmedMemory(USER_ID)).thenReturn(true);
+        var pendingEdit = edit(List.of("confirmed"), List.of(), List.of());
+
+        assertThat(repository.commitFlush(USER_ID, pendingEdit)).isFalse();
+        assertThat(repository.commitBackground(USER_ID, CURSOR, NEXT, pendingEdit)).isFalse();
+        verify(memoryMapper, never()).invalidate(USER_ID, "confirmed");
+        verify(cursorMapper, never()).advance(USER_ID, CURSOR, NEXT);
+    }
+
+    @Test
+    void legacyWritesPauseOnUnsupportedSchemaOrMissingCursor() {
+        var pendingEdit = edit(List.of("would-erase"), List.of(), List.of());
+        when(schema.layoutForWrite()).thenReturn(AgentMemorySchema.Layout.UNSUPPORTED);
+        assertThat(repository.commitFlush(USER_ID, pendingEdit)).isFalse();
+        when(cursorMapper.lockUser(USER_ID)).thenReturn(null);
+        assertThat(repository.commitBackground(USER_ID, CURSOR, NEXT, pendingEdit)).isFalse();
+        verifyNoInteractions(memoryMapper);
+        verify(cursorMapper, never()).advance(USER_ID, CURSOR, NEXT);
     }
 
     private static AgentMemoryEdit edit(List<String> deleteIds, List<AgentMemoryEdit.Update> updates,

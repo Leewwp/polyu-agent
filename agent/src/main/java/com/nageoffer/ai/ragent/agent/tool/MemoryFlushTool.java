@@ -37,6 +37,7 @@ import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
 import java.util.Map;
+import java.util.stream.Collectors;
 
 /**
  * 记忆整理工具：模型只有触发权没有内容写入权，记什么忘什么由服务端仲裁
@@ -94,7 +95,7 @@ public class MemoryFlushTool implements AgentTool {
         String conversationId = context.getSessionId();
 
         try {
-            AgentMemoryOutcome outcome = memoryFlusher.flush(userId, requestMessageId);
+            AgentMemoryOutcome outcome = memoryFlusher.flush(userId, conversationId, requestMessageId);
             refreshSnapshot(context, userId);
 
             log.info("记忆整理完成, userId={}, conversationId={}, status={}, 内容变更={}",
@@ -102,8 +103,8 @@ public class MemoryFlushTool implements AgentTool {
 
             return render(toolCallId, outcome);
         } catch (Exception e) {
-            log.error("记忆整理工具执行异常, userId={}, conversationId={}",
-                    userId, conversationId, e);
+            log.error("记忆整理工具执行异常, userId={}, conversationId={}，异常类型: {}",
+                    userId, conversationId, e.getClass().getSimpleName());
 
             return buildResult(toolCallId,
                     "记忆整理执行异常，无法确认本次内容是否已写入长期记忆。"
@@ -119,21 +120,28 @@ public class MemoryFlushTool implements AgentTool {
         try {
             runtimeContext.put(AgentUserMemoryMiddleware.SNAPSHOT_KEY, memoryFlusher.reloadSnapshot(userId));
         } catch (Exception e) {
-            log.warn("长期记忆快照刷新失败, 当前会话记忆视图未更新, userId={}", userId, e);
+            log.warn("长期记忆快照刷新失败, 当前会话记忆视图未更新, userId={}，异常类型: {}", userId, e.getClass().getSimpleName());
         }
     }
 
     /**
      * 只有 COMMITTED 返回 SUCCESS；不设置 default，确保新增枚举值时编译器提示未覆盖
-     * 只报已提交的变更与判定说明，怎么据此回答用户写在工具声明里，不在每次结果里重复
+     * COMMITTED 只说明本次整理正常结束，逐项是否写入以提交的正文变更为准
      */
     private ToolResultBlock render(String toolCallId, AgentMemoryOutcome outcome) {
         Status status = outcome.status();
         String text = switch (status) {
             case COMMITTED -> (outcome.changes().isEmpty()
-                    ? "整理完成，这次没有产生记忆变更。"
-                    : "整理完成，本次实际发生的记忆变更如下：\n- " + String.join("\n- ", outcome.changes()))
-                    + explanationOf(outcome);
+                    ? "这次没有产生记忆内容变更。"
+                    : "本次已提交 " + outcome.changes().size() + " 项记忆变更：\n- "
+                            + outcome.changes().stream().map(MemoryFlushTool::committedOperation)
+                            .collect(Collectors.joining("\n- ")) + "\n")
+                    + " 对具体记住、修改或删除的内容，本工具未能确认完成哪些要求。请勿推断或复述记忆正文。";
+            case NEEDS_CONFIRMATION -> "遗忘尚未完成。请让用户在本会话的待确认项里选择具体记忆；"
+                    + "只会清除用户明确选定的完整条目。";
+            case NEEDS_PASSAGE_SELECTION -> "这条新内容还未记住。请让用户在本会话的待确认项中选择原消息里要记住的片段，也可以拒绝。";
+            case NEEDS_UPDATE_REVIEW -> "这条修改尚未完成。请让用户在本会话检查待确认项，或用新消息分开说明要怎么改。";
+            case PROTECTED -> "当前记忆保护暂停了这次整理，未写入任何变更。";
             case NOTHING_PENDING, BELOW_THRESHOLD -> throw new IllegalStateException(
                     "记忆整理工具收到只属于后台学习的结局: " + status);
             case BUSY -> "另一次记忆整理正在进行，这次调用没有执行新的记忆变更";
@@ -145,8 +153,20 @@ public class MemoryFlushTool implements AgentTool {
         return buildResult(toolCallId, text, status != Status.COMMITTED);
     }
 
-    private static String explanationOf(AgentMemoryOutcome outcome) {
-        return outcome.explanation().isBlank() ? "" : "\n判定说明：" + outcome.explanation();
+    private static String committedOperation(String change) {
+        if (change.startsWith("新增：")) {
+            return "新增";
+        }
+        if (change.startsWith("修改：")) {
+            return "修改";
+        }
+        if (change.startsWith("删除：")) {
+            return "删除";
+        }
+        if (change.startsWith("容量已满，移除最早的一条：")) {
+            return "容量淘汰";
+        }
+        return "已提交变更";
     }
 
     private ToolResultBlock buildResult(String toolCallId, String text, boolean isError) {
