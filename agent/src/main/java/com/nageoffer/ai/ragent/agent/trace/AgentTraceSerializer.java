@@ -17,6 +17,8 @@
 
 package com.nageoffer.ai.ragent.agent.trace;
 
+import com.nageoffer.ai.ragent.agent.memory.AgentUserMemoryMiddleware;
+
 import cn.hutool.json.JSONConfig;
 import cn.hutool.json.JSONUtil;
 import io.agentscope.core.message.ContentBlock;
@@ -79,7 +81,7 @@ class AgentTraceSerializer {
     }
 
     /**
-     * 模型这次实际看到的完整消息列表，人设、记忆块、摘要、工具结果都在里面
+     * 模型输入的消息结构，长期记忆注入块只保留角色和名称
      */
     String messages(List<Msg> messages) {
         if (!captureContent) {
@@ -356,7 +358,7 @@ class AgentTraceSerializer {
         Map<String, Object> item = new LinkedHashMap<>();
         item.put("role", msg.getRole() == null ? null : msg.getRole().name().toLowerCase(Locale.ROOT));
         item.put("name", msg.getName());
-        item.put("blocks", describeBlocks(msg.getContent()));
+        item.put("blocks", AgentUserMemoryMiddleware.isMemoryBlock(msg) ? List.of() : describeBlocks(msg.getContent()));
         return item;
     }
 

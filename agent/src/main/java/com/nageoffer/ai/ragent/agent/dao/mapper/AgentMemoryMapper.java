@@ -19,10 +19,16 @@ package com.nageoffer.ai.ragent.agent.dao.mapper;
 
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.nageoffer.ai.ragent.agent.dao.entity.AgentMemoryDO;
+import com.nageoffer.ai.ragent.agent.memory.AgentMemoryForget;
+import org.apache.ibatis.annotations.Arg;
+import org.apache.ibatis.annotations.ConstructorArgs;
+import org.apache.ibatis.annotations.Options;
 import org.apache.ibatis.annotations.Param;
+import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
 
 import java.util.Date;
+import java.util.List;
 
 /**
  * 长期记忆条目 Mapper，修改全走条件 UPDATE 换取影响行数：目标不存在、已失效或不属于该用户都返回 0
@@ -46,7 +52,8 @@ public interface AgentMemoryMapper extends BaseMapper<AgentMemoryDO> {
     @Update("""
             UPDATE t_agent_memory
             SET content = #{content}, source_type = #{sourceType}, source_message_id = #{sourceMessageId},
-                expressed_at = #{expressedAt}, update_time = CURRENT_TIMESTAMP
+                expressed_at = #{expressedAt},
+                update_time = GREATEST(clock_timestamp(), update_time + INTERVAL '1 microsecond')
             WHERE id = #{id} AND user_id = #{userId} AND invalid_at IS NULL
             """)
     int updateContent(@Param("userId") String userId,
@@ -55,4 +62,44 @@ public interface AgentMemoryMapper extends BaseMapper<AgentMemoryDO> {
                       @Param("sourceType") String sourceType,
                       @Param("sourceMessageId") String sourceMessageId,
                       @Param("expressedAt") Date expressedAt);
+    @Select("""
+            SELECT EXISTS (
+                SELECT 1 FROM t_agent_memory WHERE user_id = #{userId} AND source_type = 'CONFIRMED'
+            )
+            """)
+    @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
+    boolean hasConfirmedMemory(@Param("userId") String userId);
+
+    @ConstructorArgs({
+            @Arg(column = "id", javaType = String.class),
+            @Arg(column = "version", javaType = String.class),
+            @Arg(column = "content", javaType = String.class)
+    })
+    @Select("""
+            SELECT id, CAST(update_time AS text) AS version, content FROM t_agent_memory
+            WHERE user_id = #{userId} AND invalid_at IS NULL
+            ORDER BY create_time, id
+            """)
+    List<AgentMemoryForget.Target> forgetTargets(@Param("userId") String userId);
+
+    @Update("""
+            UPDATE t_agent_memory
+            SET content = #{content}, source_type = 'CONFIRMED', source_message_id = #{sourceMessageId},
+                expressed_at = #{expressedAt},
+                update_time = GREATEST(clock_timestamp(), update_time + INTERVAL '1 microsecond')
+            WHERE user_id = #{userId} AND id = #{id} AND invalid_at IS NULL
+              AND CAST(update_time AS text) = #{version}
+              AND (source_message_id IS NULL OR source_message_id < #{sourceMessageId})
+            """)
+    int replace(@Param("userId") String userId, @Param("id") String id, @Param("version") String version,
+                @Param("content") String content, @Param("sourceMessageId") String sourceMessageId,
+                @Param("expressedAt") Date expressedAt);
+
+    @Update("""
+            UPDATE t_agent_memory
+            SET content = '', invalid_at = clock_timestamp(), update_time = clock_timestamp()
+            WHERE user_id = #{userId} AND id = #{id} AND invalid_at IS NULL
+              AND CAST(update_time AS text) = #{version}
+            """)
+    int erase(@Param("userId") String userId, @Param("id") String id, @Param("version") String version);
 }

@@ -726,6 +726,7 @@ export const useAgentChatStore = create<AgentChatState>((set, get) => {
           }
           return {
             id: item.id,
+            persisted: true,
             role: isAssistant ? ("assistant" as const) : ("user" as const),
             content: item.content,
             thinking: item.thinkingContent || undefined,

@@ -24,5 +24,9 @@ import java.util.List;
  * 只由解析处在校验通过后构造；下游只读这份原始结论，Edit 另生成执行计划，所以不额外做不可修改拷贝
  * 说明不代表已经保存，保存与否以提交结果为准
  */
-public record AgentMemoryJudgement(List<AgentMemoryDecision> decisions, String explanation) {
+public record AgentMemoryJudgement(List<AgentMemoryDecision> decisions, String explanation, List<String> forgetMessageIds) {
+
+    public AgentMemoryJudgement(List<AgentMemoryDecision> decisions, String explanation) {
+        this(decisions, explanation, List.of());
+    }
 }

@@ -110,6 +110,7 @@ export interface AgentBlockUI {
 
 export interface AgentMessage {
   id: string;
+  persisted?: boolean;
   role: AgentRole;
   content: string;
   thinking?: string;

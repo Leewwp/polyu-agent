@@ -29,6 +29,7 @@ import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -68,6 +69,7 @@ class AgentMemoryFlusherTest {
         when(memoryRepository.loadRecentBefore(eq(USER_ID), eq("c-1"), eq(REQUEST.getId()), any(Integer.class))).thenReturn(List.of());
         when(memoryRepository.loadUserMessagesAfter(eq(USER_ID), eq(REQUEST.getId()), any(Integer.class))).thenReturn(List.of());
         when(memoryRepository.listActiveItems(USER_ID)).thenReturn(List.of());
+        when(memoryRepository.commitFlush(eq(USER_ID), any())).thenReturn(true);
     }
 
     @Test
@@ -98,7 +100,7 @@ class AgentMemoryFlusherTest {
         AgentMemoryOutcome outcome = flusher.flush(USER_ID, REQUEST.getId());
 
         assertThat(outcome.status()).isEqualTo(Status.COMMITTED);
-        assertThat(outcome.changes()).containsExactly("新增：用户戴眼镜");
+        assertThat(outcome.changes()).containsExactly("新增：\"用户戴眼镜\"");
         assertThat(outcome.explanation()).isEqualTo("戴眼镜是稳定信息");
         ArgumentCaptor<AgentMemoryEdit> edit = ArgumentCaptor.forClass(AgentMemoryEdit.class);
         verify(memoryRepository).commitFlush(eq(USER_ID), edit.capture());
@@ -128,7 +130,7 @@ class AgentMemoryFlusherTest {
 
         assertThat(outcome.status()).isEqualTo(Status.COMMITTED);
         assertThat(outcome.explanation()).contains("清空");
-        verify(memoryRepository, never()).commitFlush(anyString(), any());
+        verify(memoryRepository).commitFlush(eq(USER_ID), argThat(AgentMemoryEdit::isEmpty));
     }
 
     /**
@@ -150,10 +152,10 @@ class AgentMemoryFlusherTest {
     }
 
     /**
-     * 判下来不用改：不进事务，判定说明照样交给工具
+     * 没有正文变更时仍检查同一事务内的写入保护
      */
     @Test
-    void noChangeShouldCarryExplanationWithoutCommit() {
+    void noChangeShouldCarryExplanationAfterProtectionCheck() {
         when(memoryJudge.judgeFlush(anyList(), any(), anyList(), anyList()))
                 .thenReturn(new AgentMemoryJudgement(List.of(), "黑色只用于这次选购，不作为长期偏好"));
 
@@ -162,7 +164,7 @@ class AgentMemoryFlusherTest {
         assertThat(outcome.status()).isEqualTo(Status.COMMITTED);
         assertThat(outcome.changes()).isEmpty();
         assertThat(outcome.explanation()).isEqualTo("黑色只用于这次选购，不作为长期偏好");
-        verify(memoryRepository, never()).commitFlush(anyString(), any());
+        verify(memoryRepository).commitFlush(eq(USER_ID), argThat(AgentMemoryEdit::isEmpty));
     }
 
     @Test
@@ -198,6 +200,18 @@ class AgentMemoryFlusherTest {
         AgentMemoryOutcome outcome = flusher.flush(USER_ID, REQUEST.getId());
 
         assertThat(outcome.status()).isEqualTo(Status.UNKNOWN);
+        assertThat(outcome.changes()).isEmpty();
+    }
+
+    @Test
+    void aNoopJudgeCannotReportSuccessWhenProtectionAppearsBeforeCommit() {
+        when(memoryJudge.judgeFlush(List.of(), REQUEST, List.of(), List.of()))
+                .thenReturn(new AgentMemoryJudgement(List.of(), "没有决策"));
+        when(memoryRepository.commitFlush(eq(USER_ID), any())).thenReturn(false);
+
+        AgentMemoryOutcome outcome = flusher.flush(USER_ID, REQUEST.getId());
+
+        assertThat(outcome.status()).isEqualTo(Status.PROTECTED);
         assertThat(outcome.changes()).isEmpty();
     }
 

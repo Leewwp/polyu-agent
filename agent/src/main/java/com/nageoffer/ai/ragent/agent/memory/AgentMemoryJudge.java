@@ -20,7 +20,6 @@ package com.nageoffer.ai.ragent.agent.memory;
 import cn.hutool.core.util.StrUtil;
 import com.fasterxml.jackson.annotation.JsonFormat;
 import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.nageoffer.ai.ragent.agent.config.AgentProperties;
 import com.nageoffer.ai.ragent.agent.config.ConditionalOnAgentEngine;
@@ -36,19 +35,19 @@ import io.agentscope.core.model.ExecutionConfig;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.Map;
 
 /**
  * 记忆裁决：一次模型调用给出怎么改记忆以及改动原因
  */
-@Slf4j
 @Component
 @ConditionalOnAgentEngine
 @RequiredArgsConstructor
@@ -105,6 +104,15 @@ public class AgentMemoryJudge {
         if (StrUtil.isBlank(prompt)) {
             throw new IllegalStateException("长期记忆抽取提示词为空");
         }
+        if (memoryProperties.isForgetConfirmationEnabled()) {
+            prompt += """
+
+                    额外回传 forgetMessageIds 数组，列出材料中请求遗忘、清空，或遗忘意图/目标需要用户确认的发言 ID。
+                    能给出确切当前条目时仍可在 decisions 中以 DELETE 提出候选。用户没批准，绝不描述为已完成。
+                    引用、翻译、举例、助手转述、对旧信息的讨论都不构成重新记忆授权。
+                    只从此次选定的新用户发言中提取明确的事实，禁止把背景或记忆内容改绑到新发言。
+                    """;
+        }
         String userJson = toJson(input);
         List<Msg> messages = List.of(
                 Msg.builder().name("system").role(MsgRole.SYSTEM).textContent(prompt).build(),
@@ -115,32 +123,17 @@ public class AgentMemoryJudge {
                 .blockOptional()
                 .orElseThrow(() -> new IllegalStateException("长期记忆裁决返回为空"));
         String raw = Msg.builder().role(MsgRole.ASSISTANT).content(response.getContent()).build().getTextContent();
-        // 解析之前先留原文：结束异常或解析失败时也看得到模型到底返回了什么
-        log.info("长期记忆裁决原文:\n{}", prettyForLog(raw));
         if (!FINISH_REASON_STOP.equals(response.getFinishReason())) {
-            throw new IllegalStateException("长期记忆裁决未正常结束, 结束原因: " + response.getFinishReason());
+            throw new IllegalStateException("长期记忆裁决未正常结束");
         }
         return raw;
-    }
-
-    /**
-     * 只用于日志：能解析成 JSON 就缩进展开，解析不了（截断、夹了别的文字）就原样输出，不影响后面的业务解析
-     */
-    private String prettyForLog(String raw) {
-        try {
-            JsonNode json = objectMapper.readTree(LLMResponseCleaner.stripMarkdownCodeFence(raw));
-            // 空正文读出来是 MissingNode，序列化成 null 会误导，照原样输出
-            return json == null || json.isMissingNode() ? raw : objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(json);
-        } catch (Exception e) {
-            return raw;
-        }
     }
 
     private String toJson(Object input) {
         try {
             return objectMapper.writeValueAsString(input);
         } catch (JsonProcessingException e) {
-            throw new IllegalStateException("长期记忆裁决材料序列化失败", e);
+            throw new IllegalStateException("长期记忆裁决材料序列化失败");
         }
     }
 
@@ -173,17 +166,26 @@ public class AgentMemoryJudge {
         try {
             output = objectMapper.readValue(stripped, Output.class);
         } catch (JsonProcessingException e) {
-            throw new IllegalStateException("长期记忆裁决输出不是约定的 JSON 对象: " + stripped, e);
+            throw new IllegalStateException("长期记忆裁决输出不是约定的 JSON 对象");
+        }
+        if (output == null) {
+            throw new IllegalStateException("长期记忆裁决输出不是约定的 JSON 对象");
         }
         String explanation = StrUtil.trimToNull(output.explanation());
         if (output.decisions() == null || explanation == null) {
-            throw new IllegalStateException("长期记忆裁决输出缺少 decisions 或 explanation: " + stripped);
+            throw new IllegalStateException("长期记忆裁决输出缺少 decisions 或 explanation");
         }
         List<AgentMemoryDecision> decisions = new ArrayList<>(output.decisions().size());
         for (DecisionOutput decision : output.decisions()) {
             decisions.add(toDecision(require(decision, "决策为空"), sourceMessages));
         }
-        return new AgentMemoryJudgement(decisions, explanation);
+        Set<String> forgetMessageIds = new LinkedHashSet<>();
+        if (memoryProperties.isForgetConfirmationEnabled() && output.forgetMessageIds() != null) {
+            for (String id : output.forgetMessageIds()) {
+                forgetMessageIds.add(requireSource(id, sourceMessages).getId());
+            }
+        }
+        return new AgentMemoryJudgement(decisions, explanation, List.copyOf(forgetMessageIds));
     }
 
     /**
@@ -202,7 +204,7 @@ public class AgentMemoryJudge {
                     source.getId(), source.getCreateTime());
             case "DELETE" -> new AgentMemoryDecision(AgentMemoryDecision.Action.DELETE,
                     require(targetId, "DELETE 缺少 id"), null, source.getId(), source.getCreateTime());
-            default -> throw new IllegalStateException("长期记忆裁决给出未知动作: " + action);
+            default -> throw new IllegalStateException("长期记忆裁决给出未知动作");
         };
     }
 
@@ -215,7 +217,7 @@ public class AgentMemoryJudge {
                 return message;
             }
         }
-        throw new IllegalStateException("长期记忆裁决决策的来源不是本次可引用的用户消息: " + sourceMessageId);
+        throw new IllegalStateException("长期记忆裁决决策的来源不是本次可引用的用户消息");
     }
 
     private static <T> T require(T value, String message) {
@@ -237,7 +239,7 @@ public class AgentMemoryJudge {
                 message.getCreateTime(), message.getContent());
     }
 
-    record Output(List<DecisionOutput> decisions, String explanation) {
+    record Output(List<DecisionOutput> decisions, String explanation, List<String> forgetMessageIds) {
     }
 
     record DecisionOutput(String action, String id, String content, String sourceMessageId) {

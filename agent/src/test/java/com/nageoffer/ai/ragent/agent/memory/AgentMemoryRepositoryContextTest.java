@@ -53,7 +53,7 @@ class AgentMemoryRepositoryContextTest {
         TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), ""), AgentMessageDO.class);
         messages = mock(AgentMessageMapper.class);
         repository = new AgentMemoryRepository(mock(AgentMemoryMapper.class), mock(AgentMemoryCursorMapper.class),
-                messages, new AgentMemoryProperties());
+                messages, new AgentMemoryProperties(), mock(AgentMemorySchema.class));
     }
 
     /**

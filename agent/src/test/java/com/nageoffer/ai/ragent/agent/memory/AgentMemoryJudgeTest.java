@@ -358,6 +358,19 @@ class AgentMemoryJudgeTest {
     }
 
     @Test
+    void malformedModelTextIsAbsentFromExceptionsAcrossModes() {
+        String fixture = "synthetic-private-marker";
+        for (boolean enabled : List.of(false, true)) {
+            memoryProperties.setForgetConfirmationEnabled(enabled);
+            answer(fixture);
+            assertThatThrownBy(() -> judge.judgeFlush(List.of(), REQUEST, List.of(), List.of()))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessage("长期记忆裁决输出不是约定的 JSON 对象")
+                    .hasNoCause();
+        }
+    }
+
+    @Test
     void shouldPropagateModelFailure() {
         IllegalStateException failure = new IllegalStateException("模型调用超时");
         when(model.stream(anyList(), any(), any())).thenReturn(Flux.error(failure));

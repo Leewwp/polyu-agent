@@ -128,7 +128,7 @@ public class AgentUserMemoryMiddleware implements MiddlewareBase {
                 .build();
     }
 
-    private static boolean isMemoryBlock(Msg msg) {
+    public static boolean isMemoryBlock(Msg msg) {
         return AgentMemoryBlock.NAME.equals(msg.getName());
     }
 }

@@ -22,6 +22,7 @@ import cn.hutool.json.JSONUtil;
 import io.agentscope.core.message.AssistantMessage;
 import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.UserMessage;
@@ -59,6 +60,17 @@ class AgentTraceSerializerTest {
     /**
      * 超限不能直接砍字符串，砍出来的是半截 JSON，LangFuse 解析不了只会当整块纯文本贴出来
      */
+    @Test
+    void injectedUserMemoryDoesNotEnterCapturedInput() {
+        AgentTraceSerializer serializer = new AgentTraceSerializer(1000, 10000, true);
+        Msg injected = Msg.builder().name("__user_memory__").role(MsgRole.SYSTEM).textContent("synthetic-private-marker").build();
+        Msg user = Msg.builder().role(MsgRole.USER).textContent("synthetic-visible-question").build();
+
+        assertThat(serializer.messages(List.of(injected, user)))
+                .contains("__user_memory__", "synthetic-visible-question")
+                .doesNotContain("synthetic-private-marker");
+    }
+
     @Test
     void shouldDegradeOversizedAttributeIntoLegalJson() {
         List<Msg> messages = new ArrayList<>();

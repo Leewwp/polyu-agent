@@ -509,11 +509,15 @@ CREATE TABLE t_agent_message (
     duration_ms         BIGINT,
     create_time         TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     update_time         TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    deleted             SMALLINT    DEFAULT 0
+    deleted             SMALLINT    DEFAULT 0,
+    memory_review       VARCHAR(16),
+    memory_review_targets TEXT
 );
 CREATE INDEX idx_agent_msg_conv ON t_agent_message (conversation_id, user_id, create_time);
 -- 长期记忆按用户跨会话取待处理消息，按 id 升序
 CREATE INDEX idx_agent_msg_user ON t_agent_message (user_id, id);
+CREATE INDEX idx_agent_memory_review_pending ON t_agent_message (user_id, conversation_id, id)
+    WHERE memory_review IS NOT NULL OR memory_review_targets IS NOT NULL;
 COMMENT ON TABLE t_agent_message IS 'Agent 消息记录';
 
 -- 工具调用审计（#486）：durable 事实仍是 t_agent_message.blocks，本表是旁路异步派生的审计行；
@@ -610,7 +614,8 @@ CREATE TABLE t_agent_memory_cursor (
     user_id         VARCHAR(20) NOT NULL PRIMARY KEY,
     last_message_id VARCHAR(20),
     create_time     TIMESTAMP   NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    update_time     TIMESTAMP   NOT NULL DEFAULT CURRENT_TIMESTAMP
+    update_time     TIMESTAMP   NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    forget_message_id VARCHAR(20)
 );
 COMMENT ON TABLE t_agent_memory_cursor IS 'Agent长期记忆整理游标';
 
@@ -1074,6 +1079,8 @@ COMMENT ON COLUMN t_agent_message.duration_ms IS '本轮 run 的服务端耗时�
 COMMENT ON COLUMN t_agent_message.create_time IS '创建时间';
 COMMENT ON COLUMN t_agent_message.update_time IS '更新时间';
 COMMENT ON COLUMN t_agent_message.deleted IS '是否删除 0：正常 1：删除';
+COMMENT ON COLUMN t_agent_message.memory_review IS '长期记忆的待确认或结算状态';
+COMMENT ON COLUMN t_agent_message.memory_review_targets IS '候选记忆条目 ID，以逗号分隔';
 
 -- t_agent_state
 COMMENT ON COLUMN t_agent_state.user_id IS '用户ID';
@@ -1112,6 +1119,7 @@ COMMENT ON COLUMN t_agent_memory_cursor.user_id IS '用户ID';
 COMMENT ON COLUMN t_agent_memory_cursor.last_message_id IS '已整理到的最后一条用户消息ID，之后的用户消息待整理；NULL 表示从该用户第一条消息开始';
 COMMENT ON COLUMN t_agent_memory_cursor.create_time IS '首次纳入长期记忆的时刻';
 COMMENT ON COLUMN t_agent_memory_cursor.update_time IS '最近一次推进游标的时刻';
+COMMENT ON COLUMN t_agent_memory_cursor.forget_message_id IS '最近一次确认遗忘时的用户消息边界';
 -- ============================================================
 -- 统一分享快照（2026-09-22，issue #124）
 -- 答案分享与会话分享是同一机制的两种粒度（CONTEXT.md 伞词条「分享快照」）：
