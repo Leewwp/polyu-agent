@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import io
 import json
 
 import pytest
@@ -46,6 +47,21 @@ def case(tmp_path):
     write_jsonl(dump, DUMP_ROWS)
     agg.write_text(json.dumps(SQL_AGG), encoding="utf-8")
     return dump, agg, out
+
+
+@pytest.mark.parametrize("final_ending", [b"", b"\r"], ids=["unterminated", "CR"])
+def test_physical_lines_stream_across_chunk_boundaries(final_ending):
+    class ShortReadStream(io.BytesIO):
+        def read(self, size=-1):
+            assert size > 0
+            return super().read(min(size, 3))
+
+    # 每次读取三个字节，使第一处 CRLF 跨越读取边界。
+    stream = ShortReadStream(b"\r \r\nrecord\rnext\nlast" + final_ending)
+    lines = replay._iter_physical_lines(stream)
+    assert next(lines) == b"\r"
+    assert stream.tell() == 3
+    assert list(lines) == [b" \r\n", b"record\r", b"next\n", b"last" + final_ending]
 
 
 class TestReplay:
