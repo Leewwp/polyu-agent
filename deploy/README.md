@@ -1,4 +1,4 @@
-# deploy/ · 生产部署指南
+# 单机部署指南
 
 单机 Docker Compose 部署方案：后端 fat-jar 镜像 + 前端 nginx 网关镜像 + 自托管中间件（PostgreSQL 16 + pgvector / Redis / MinIO / RocketMQ 5.2 / Elasticsearch 9.4.2 + IK）+ certbot 证书签发续期。
 
@@ -8,18 +8,18 @@
 
 | 文件 | 角色 |
 | --- | --- |
-| `backend.Dockerfile` | 后端镜像：Maven 3.9.11 构建 → JRE 17，入口=bootstrap fat jar，非 root 运行 |
+| `backend.Dockerfile` | 后端镜像：Maven 3.9 系列构建 → JRE 17，入口=bootstrap fat jar，非 root 运行 |
 | `mcp.Dockerfile` | MCP 工具服务镜像（#164）：mcp-server 模块 fat jar，堆 256m 对应 384m 限额 |
 | `frontend-nginx.Dockerfile` | 前端+网关镜像：Vite build → nginx 直出 SPA + 反代 |
 | `nginx/polyu-http.conf` | HTTP 网关（随镜像烧入）：ACME webroot + 301；http 顶层共用声明（map/resolver/limit_req zone） |
 | `nginx/polyu-tls.conf` | TLS server 块（443）：/api/ /minio/ SPA；chat/stop 端点 limit_req（独立桶） |
-| `polyu-prod.compose.yaml` | 生产九服务：app / PG / Redis / MinIO / RocketMQ / ES+IK / MCP 工具服务 / nginx / certbot(tls profile) |
+| `polyu-prod.compose.yaml` | 九个常驻服务：应用、PostgreSQL、Redis、MinIO、RocketMQ NameServer 和 Broker、Elasticsearch、MCP、nginx。certbot 由 `tls` profile 按需运行。 |
 | `.env.example` | 密钥 env 模板（占位值）；复制为 `polyu-prod.env` 填真实值，不入仓 |
 | `pg-backup.sh` | PG 每日备份（crontab 调用；容器内 socket 信任连接，脚本零明文凭据） |
 | `certbot-renew-alert.sh` | certbot 周日续期+notAfter≥now+20d 校验+失败 SMTP 告警（crontab 调用；凭据运行时读 polyu-prod.env，`--dry-run`/`--test-alert` 演练位） |
 | `server-init.sh` | 宿主首启初始化（幂等）：vm.max_map_count、/opt/polyu 目录、broker 存储属主 |
 
-配套：`bootstrap/src/main/resources/application-prod.yaml`（prod profile，拓扑覆盖无密钥）、`.github/workflows/deploy.yml`（部署 CI）。
+配套文件见 [prod 应用配置](../bootstrap/src/main/resources/application-prod.yaml)和[部署工作流](../.github/workflows/deploy.yml)。
 
 ## 密钥面（不入仓 / 不入镜像 / 不入 compose）
 
@@ -39,197 +39,100 @@ CI 使用 GitHub Actions 的 production 环境密钥，仅允许 main 分支部�
 
 服务器不存任何长期 GitHub 凭据：每次部署用一次性 `GITHUB_TOKEN` 登录 GHCR 拉取后即 logout。
 
-## 首次部署（按序）
+## 首次部署前的准备
 
-```bash
-cd <仓库根>
-
-# 0. 前置：GitHub Actions secrets 已配（见上表）；
-#    代码已 push main 且 deploy workflow 已成功构建四个镜像
-# 1. 宿主初始化（幂等；vm.max_map_count + /opt/polyu 目录 + broker 存储属主）
-ssh -i <密钥> <用户>@<服务器IP> 'sudo bash -s' < deploy/server-init.sh
-
-# 2. 准备并上传密钥 env（本地复制 .env.example 填值后）
-scp -i <密钥> polyu-prod.env <用户>@<服务器IP>:/opt/polyu/polyu-prod.env
-
-# 3. 获得首次部署授权后，设置 POLYU_LEGACY_RELEASE=enabled，再到 GitHub Actions 的 deploy 工作流运行 operation=legacy。
-#    deploy 步骤检测到 polyu-prod.env 已就位后自动：sed 更新镜像 tag → 临时 token 登录 GHCR →
-#    pull → up -d → 退出登录。服务器全程不需要 GitHub 凭据。
-#
-#    备选手动路径（不想走 CI 时，需要一个 read:packages 的 PAT）：
-#      ssh -i <密钥> <用户>@<服务器IP>
-#      cd /opt/polyu && printf '%s' "<GHCR PAT>" | docker login ghcr.io -u <github用户名小写> --password-stdin
-#      docker compose --env-file polyu-prod.env -f polyu-prod.compose.yaml up -d
-```
-
-内网/未公开阶段可通过 SSH 隧道访问（防火墙不必放行 80/443）：
-
-```bash
-ssh -i <密钥> -L 8080:localhost:80 <用户>@<服务器IP>
-# 浏览器 http://localhost:8080 ；后端直查 http://localhost:9090（HOST_PORT_APP 映射）
-```
-
-admin 初始口令：`polyu-prod.env` 的 `RAGENT_BOOTSTRAP_ADMIN_PASSWORD`；留空则
-`AdminUserBootstrap` 随机生成并在首次启动日志打印一次（`docker compose logs polyu-app | grep -i admin`）。
+1. 配置 GitHub 的 `production` 环境和上表所列密钥。核对目标 main 提交的四个镜像均构建成功。
+2. 核对 [server-init.sh](server-init.sh) 中的账号与目录。脚本要求 Linux 宿主上的管理员权限，递归调整 `/opt/polyu` 的属主，默认账号为 `ubuntu`。仅在目录和账号都符合预期的全新宿主执行。
+3. 将同一提交的 [polyu-prod.compose.yaml](polyu-prod.compose.yaml)、[schema_pg.sql](../resources/database/schema_pg.sql) 和 [init_data_pg.sql](../resources/database/init_data_pg.sql) 放到新宿主的 `/opt/polyu/`，保留文件名。初始化脚本只创建目录，不会复制这些文件。已有受保护环境按维护流程处理，避免覆盖现役文件。
+4. 从 [.env.example](.env.example) 生成仅部署账号可读的 `/opt/polyu/polyu-prod.env`。空用户库首启前设置 `RAGENT_BOOTSTRAP_ADMIN_PASSWORD`。生产日志只记录引导状态。引导仅在没有现有用户时执行，修改环境变量不会重置已有管理员的密码。
+5. 在 `/opt/polyu` 核对镜像和配置，运行 `docker compose --env-file polyu-prod.env -f polyu-prod.compose.yaml --profile tls config --quiet`。通过后按 [TLS 指南](#tls-启用)准备证书和挂载目录。网关镜像启动时即加载 TLS 配置。
+6. 新宿主需要独立的首次上线方案。当前工作流不提供空白环境的一键安装。`operation=legacy` 会先检查已登记的恢复基线，随后又要求尚未登记，无法完成首次部署。已有部署按[发布保护手册](../resources/release/README.md)核验现役版本、回退条件与上线授权。
 
 ## 日常部署
 
-main 上的发布输入变化构建四镜像并记录 GHCR 摘要。保护发布启用后，由受信发布方在核对全部待上线变更和前序生产版本后，使用已通过检查的构建 run 发起发布。main 推送只准备镜像。旧版入口仅允许在专门授权下手动执行。发布状态、首次登记、健康探针、恢复与值守见[发布保护手册](../resources/release/README.md)。
+main 上的发布输入变化构建四镜像并记录 GHCR 摘要。保护发布启用后，由受信发布方在核对全部待上线变更和前序生产版本后，使用已通过检查的构建 run 发起发布。main 推送只准备镜像。发布状态、首次登记、健康探针、恢复与值守见[发布保护手册](../resources/release/README.md)。
 
 ## 数据库升级（新环境首启外）
 
-PG 建表只在**空数据卷首启**自动执行（schema_pg.sql + init_data_pg.sql）；此后升级按
-`resources/database/upgrades/` 手工执行：
+PostgreSQL 只在空数据卷首启时按顺序应用 `schema_pg.sql` 和 `init_data_pg.sql`。已有数据库按[数据库指南](../resources/database/README.md)确定未执行的升级文件。生产升级在[监督维护流程](../resources/release/README.md#监督维护后登记新版本)内执行。先确认目标数据库、备份和升级顺序。
+
+在宿主的 `/opt/polyu` 使用相同的 env 与 Compose 文件。将当前维护窗口审核通过的单个 SQL 文件传入 `psql`。以下变量分别指向当前环境配置的 PostgreSQL 用户和本次待执行的 SQL 文件。
 
 ```bash
-# 容器走 compose 默认命名（项目名 + 服务名），不是裸服务名；
-# 用 compose exec 免依赖具体容器名，与部署链同一 env/compose 文件
-ssh -i <密钥> <用户>@<服务器IP> \
-  'cd /opt/polyu && docker compose --env-file polyu-prod.env -f polyu-prod.compose.yaml exec -T polyu-pg psql -U polyu -d ragent -v ON_ERROR_STOP=1' \
-  < resources/database/upgrades/v2.0.0/xxxx.sql
+docker compose --env-file polyu-prod.env -f polyu-prod.compose.yaml \
+  exec -T polyu-pg psql -X -v ON_ERROR_STOP=1 -U "$PG_USER" -d ragent -f - < "$UPGRADE_SQL"
 ```
 
-## 功能开关透传（feature flags）
+## 功能开关
 
-开关键必须在 compose 的 `polyu-app.environment` 里列出才会进容器——只在
-`polyu-prod.env` 里翻转而 compose 未列的键是**静默 no-op**（2026-09-16 RAG_SITE 漏列教训）。
-现列出的开关键（env 文件里按需覆盖，缺省值与 application.yaml 默认一致）：
+只修改 `polyu-prod.env` 中已在 [Compose](polyu-prod.compose.yaml) 的 `polyu-app.environment` 透传的键。核对[应用配置](../bootstrap/src/main/resources/application.yaml)与对应数据库升级。受保护环境的配置变更和重新登记步骤见[发布保护手册](../resources/release/README.md#发布恢复与值守)。
 
-- `RAG_NEWS_ENABLED`（默认 `false`）：资讯流管线。
-- `RAG_CALENDAR_ENABLED`（默认 `false`，#192）：校历关键日期管线——开启后
-  `KeyDateSyncJob` 按 `rag.calendar.sync-cron`（默认每日 07:30 Asia/Hong_Kong）日级抓取
-  AR 五个校历页面，五源解析过门禁后原子写入 `t_key_date`（事件）与 `t_key_date_source`
-  （源状态）；种子五行走 `init_data_pg.sql`（存量库走 `upgrades/v2.0.0/260930_key_date_ingest.sql`）。
-  源级人工启停=`t_key_date_source.enabled`（'0' 不抓取不复活），与全局开关正交。
-- `RAG_CLASSIFIER_ENABLED`（默认 `false`，#430）：回答前分类器守卫——**两链共享**
-  （Agent 链 `/agent/v1/chat` 与 RAG 链 `/rag/v3/chat` 同一守卫组件）。开启后对开放域
-  无关直答题确定性拒答：确定性规则先行（机构/校园语境放行、开放域形态高精度拒答），
-  不确定带走轻量 LLM 判定（fail-open，误拒优先于漏拒）；拒绝走各链既有消息流，
-  SSE 事件序与普通回答一致。绑定 `rag.classifier.enabled`；判据门轮与灰度启动另立
-  专票，生产施加须待其预授权。
-- `RAG_ASOF_ENABLED`（默认 `false`，#413/#414）：as-of 日期事实注入——开启后组装层
-  对**带日期证据**的检索块在块首注入〔日期事实〕行（绑定 `rag.asof.enabled`）；无日期
-  证据块按「日期未知」降级不注入（宁缺事实行、不产虚构判定）。#444 灰度与
-  `RAG_CLASSIFIER_ENABLED` 两 flag 同开/同关；生产块日期元数据依赖
-  `upgrades/v2.0.0/261029_11_kb_chunk_date_metadata.sql`（`t_knowledge_chunk.source_date`
-  列，存量库须先施加再谈生效面）。
+| 透传开关 | 默认值 | 用途 |
+| --- | --- | --- |
+| `RAG_NEWS_ENABLED` | `false` | 资讯流和日报。 |
+| `RAG_CALENDAR_ENABLED` | `false` | 校历关键日期。已有库需要[校历升级](../resources/database/upgrades/v2.0.0/260930_key_date_ingest.sql)。 |
+| `RAG_SITE_ENABLED` | `false` | 站点反馈和关于页内容接口。 |
+| `RAGENT_ANONYMOUS_ENABLED` | `false` | 游客试用及每日限额。 |
+| `RAGENT_REGISTRATION_ENABLED` | `false` | 开放注册。先配置邮件发送。 |
+| `SHARE_ENABLED` | `true` | 答案和会话分享。 |
+| `RAG_CLASSIFIER_ENABLED` | `false` | Agent 和 RAG 共用的回答前分类器守卫。 |
+| `RAG_ASOF_ENABLED` | `false` | 在有日期证据的检索块中注入日期事实。已有库需要[分块日期字段升级](../resources/database/upgrades/v2.0.0/261029_11_kb_chunk_date_metadata.sql)。 |
 
-## 本机冒烟（不占生产端口）
+## 本机发布演练
 
-镜像构建（根目录为 context；本机若 Docker Hub 不可达，可经镜像源补拉基础镜像后 retag）：
+在仓库根目录运行 [Docker 演练脚本](../resources/release/docker-drill.sh)。该脚本使用独立 Compose 项目、临时 TLS 和本机随机端口测试发布、探针及回退。运行条件和覆盖范围见[本地可重复验收](../resources/release/README.md#本地可重复验收)。
 
 ```bash
-docker build -f deploy/backend.Dockerfile -t polyu-backend:f2 .
-docker build -f deploy/frontend-nginx.Dockerfile -t polyu-frontend:f2 .
+bash resources/release/docker-drill.sh
 ```
 
-起一套冒烟栈（ES 需要宿主 `vm.max_map_count ≥ 262144`，Linux 按 server-init.sh 落 sysctl；
-本机若已有服务占用标准端口，HOST_PORT_* 全套错峰）：
+### 使用实际镜像冒烟
+
+从仓库根目录构建需要验证的镜像。MCP、Elasticsearch 和 MinIO 可使用已构建的对应版本。
 
 ```bash
-mkdir -p /tmp/polyu-prod-smoke/rmq-store && cd /tmp/polyu-prod-smoke
-cp <仓库根>/deploy/polyu-prod.compose.yaml .
-cp <仓库根>/resources/database/schema_pg.sql <仓库根>/resources/database/init_data_pg.sql .
-cat > smoke.env <<'EOF'
-IMAGE_BACKEND=polyu-backend:f2
-IMAGE_FRONTEND=polyu-frontend:f2
-IMAGE_ES=<本机已有 ES+IK 镜像>
-IMAGE_MCP=<本机已有 mcp 镜像，或 ghcr.io 拉取的 polyu-agent-mcp:latest>
-IMAGE_MINIO=<本机已有 minio 镜像，或 ghcr.io 拉取的 polyu-agent-minio:RELEASE.2025-10-15T17-29-55Z>
-POSTGRES_USER=polyu
-POSTGRES_PASSWORD=smoke-pg-pass
-REDIS_PASSWORD=smoke-redis-pass
-MINIO_ROOT_USER=polyu-minio
-MINIO_ROOT_PASSWORD=smoke-minio-pass
-ELASTIC_USERNAME=elastic
-ELASTIC_PASSWORD=smoke-elastic-pass
-ASSETS_PUBLIC_URL=http://localhost:18080/minio/ragent-assets
-HOST_PORT_APP=19090
-HOST_PORT_PG=15432
-HOST_PORT_REDIS=16379
-HOST_PORT_MINIO=19000
-HOST_PORT_ES=19200
-HOST_PORT_HTTP=18080
-HOST_PORT_HTTPS=18443
-APP_JAVA_OPTS=-Xms512m -Xmx1g
-ES_JAVA_OPTS=-Xms512m -Xmx512m
-EOF
-docker compose --env-file smoke.env -f polyu-prod.compose.yaml up -d
-# 自检：网关 SPA / 后端经网关 / ES 健康（B2 后带凭据）
-curl -s -o /dev/null -w '%{http_code}\n' http://localhost:18080/            # 200
-curl -s http://localhost:18080/api/ragent/ | head -c 80                     # Spring 业务 JSON=反代通
-curl -s -H "Authorization: Basic $(printf elastic:smoke-elastic-pass | base64)" http://localhost:19200/_cluster/health | head -c 60   # ES（Authorization 头形态，compose healthcheck 同式）
-docker compose --env-file smoke.env -f polyu-prod.compose.yaml down -v
+docker build -f deploy/backend.Dockerfile -t polyu-backend:smoke .
+docker build -f deploy/frontend-nginx.Dockerfile -t polyu-frontend:smoke .
 ```
 
-编排设计说明（复现排查用）：
+在独立目录复制 Compose、两份数据库初始化文件和环境模板，配置测试用镜像、凭据与空闲的 `HOST_PORT_*`。准备独立的 `rmq-store/` 目录，Linux 宿主由 UID 3000 写入。用自己生成的测试证书满足网关的证书路径，并启用本机的证书信任。用 `docker compose -p "$SMOKE_PROJECT" --env-file smoke.env -f polyu-prod.compose.yaml config --quiet` 检查插值，然后以相同项目名和 env 文件运行 `up -d`。
 
-- **broker 健康检查勿用 `mqadmin`**：每次探测在容器内 fork JVM，叠加 broker 堆撞 mem_limit 被 cgroup OOM kill——用日志行 `grep 'boot success'`。
-- **rocketmq logs/store 勿用命名卷**：镜像未预建目录，命名卷首挂 root 属主，uid 3000 写入全瘫——日志走 stdout；存储 bind mount `rmq-store/`（宿主 chown 3000:3000）。
-- **broker 堆与限额**：768m 堆启动突发 RSS 偏大，640m 堆 + mem_limit 1536m 稳定。
-- **nginx upstream**：必须变量 + `resolver 127.0.0.11` 运行时解析，静态 proxy_pass 固化 IP 在容器重建后持续 502。
+检查容器健康状态、HTTPS 首页、经网关的 `/api/ragent/user/me` 应用响应和 Elasticsearch 的本机 `/_cluster/health`。Elasticsearch 健康端点需使用本次测试的配置凭据。结束时使用相同的 Compose 选项运行 `down`。只有确认该项目的卷为可丢弃的测试数据时才追加 `--volumes`。
 
 ## TLS 启用
 
-前置：域名 A 记录 `@ / www → <服务器IP>` 生效；云防火墙放行 80/443。
+网关镜像同时加载 [HTTP 配置](nginx/polyu-http.conf)和 [TLS 配置](nginx/polyu-tls.conf)。自托管其他域名时，在构建前替换两份配置中的域名和证书路径。准备匹配证书和 Nginx 可读的私钥，将其挂载到 Compose 的 `CERTS_DIR`。设置 `ASSETS_PUBLIC_URL` 为 `https://<域名>/minio/ragent-assets`。
 
-1. 首签证书（Let's Encrypt；certbot 为 tls profile 服务，run 时须 `--profile tls`）：
-   ```bash
-   # 服务器 /opt/polyu
-   docker compose --env-file polyu-prod.env -f polyu-prod.compose.yaml --profile tls run --rm certbot \
-     certonly --webroot -w /var/www/certbot \
-     -d <域名> -d www.<域名> \
-     --email <邮箱> --agree-tos --no-eff-mail
-   ```
-2. 启用 TLS：`nginx/polyu-tls.conf`（443 server 块，`/api/`、`/minio/`、SPA 与 http 版同构）随镜像构建；
-   `polyu-http.conf` 的 80 server 收敛为 ACME + 301（map/resolver 两文件共用，声明在 http 版顶层）；
-   compose 的 nginx 健康检查改 https 直探（80 已 301，http 探测会跟随跳转撞证书域名不匹配）；
-   `polyu-prod.env` 的 `ASSETS_PUBLIC_URL` 改 `https://<域名>/minio/ragent-assets`（完整前缀含桶名，O3/L6）；push 走 CI 重建。
-   建议：先用一次性 nginx 容器挂真证书验证（`curl --resolve` 不带 `-k`，ssl_verify=0 通过）再上生产。
-3. 续期：服务器 crontab 周日 04:00 调 `certbot-renew-alert.sh`（renew→nginx reload→notAfter≥now+20d
-   校验，不满足或任一步失败经生产 SMTP 告警；观测点=续期后 `notAfter` 应跳入新 90 天窗，日志
-   `/opt/polyu/certs-renew.log`）。
-4. edge 加固（已随网关配置内置）：`X-Forwarded-For` 覆写 `$remote_addr`（应用侧限流/锁定/配额取真实来源）、
-   `/api/`+`/minio/` 收敛 CORS 响应头、`/minio/` 非 GET 拒+大小上限、全 location nosniff、HSTS、
-   `www.<域名>` 独立 server 301→apex、两个 GET chat 端点拒 `Sec-Fetch-Site: cross-site`。
-
-## 备份与可观测（最小集：零新增服务）
-
-### 1. PG 每日备份
+新宿主尚未取得证书时，项目网关无法启动。先为两个域名设置 DNS。使用 Certbot 的 webroot 模式时，由独立的临时 HTTP 服务在 80 端口提供 `/.well-known/acme-challenge/`，该服务应读取 Compose 的 `CERTBOT_WWW` 目录。成功签发后，先释放临时服务占用的端口，再启动项目网关。已有匹配证书时跳过签发。证书签发命令在宿主的 `/opt/polyu` 执行，`SITE_DOMAIN` 和 `ACME_EMAIL` 由部署方提供。
 
 ```bash
-# 服务器 crontab（建议 04:30：避开 04:00 证书续期 reload 与 RocketMQ deleteWhen 窗口）
-crontab -e
-#   30 4 * * * /opt/polyu/pg-backup.sh >> /opt/polyu/backups/pg-backup.log 2>&1
+docker compose --env-file polyu-prod.env -f polyu-prod.compose.yaml --profile tls run --rm certbot \
+  certonly --webroot -w /var/www/certbot \
+  -d "$SITE_DOMAIN" -d "www.$SITE_DOMAIN" \
+  --email "$ACME_EMAIL" --agree-tos --no-eff-mail
 ```
 
-- 产物 `/opt/polyu/backups/pg-YYYYMMDD-HHMM.sql.gz`，滚动保留 7 天（可在脚本 `RETAIN_DAYS` 调整）；
-  凭据面：pg_dump 经 `docker compose exec` 在容器内走本地 socket（trust），脚本零明文口令。
-- 恢复：`gunzip -c pg-*.sql.gz | docker compose ... exec -T polyu-pg psql -U <用户> <库>`（`-T` 等效免 TTY）。
-- 服务器侧先 `mkdir -p /opt/polyu/backups`（server-init.sh 未预建，首次安装 crontab 前补）。
+网关启动后，HTTP 提供 ACME challenge 并将其他请求重定向到 HTTPS。检查首页和后端 API，同时验证两个域名的 TLS 证书。使用 [certbot-renew-alert.sh](certbot-renew-alert.sh)配置续期任务。脚本在续期后重载 nginx 并核验证书剩余有效期。
 
-### 2. 云监控告警（云厂商控制台免费层）
+## 备份和监控
 
-对轻量服务器建议配置：磁盘使用率 >70%、内存使用率 >85%、CPU >90%（各持续 5 分钟）告警，
-通知走免费邮件/短信渠道。
+### 每日备份
 
-### 3. 外部拨测（可选，如 UptimeRobot 免费档）
+[pg-backup.sh](pg-backup.sh) 在 PostgreSQL 容器中执行逻辑备份，检查文件非空和 gzip 完整性。默认写入 `/opt/polyu/backups/`，保留策略由 `RETAIN_DAYS` 控制。定时任务如果把日志写入这个目录，先创建目录并限制访问权限，再安装定时任务。检查定时任务的退出状态和最近成功时间。
 
-- `https://<域名>/`（SPA 静态，断言 200）+ `https://<域名>/api/ragent/user/me`
-  （**任意响应即 up**——未登录返回业务 401 JSON 仍证明网关+后端链路活；别选「expects 200」）；
-- 价值=外部视角全链路（DNS/证书/网关/后端），补云控制台内部监控的盲区。
+每次恢复演练只选一个已核对的备份。将 `BACKUP` 设为该文件，`RESTORE_DB` 设为隔离环境中创建的空库，`PG_USER` 设为该环境的用户。使用支持 pgvector 的 PostgreSQL 16 实例。
 
-### 4. nginx chat 端点限流（limit_req，LLM 成本面）
+```bash
+set -o pipefail
+gzip -t "$BACKUP" && gzip -dc "$BACKUP" | psql -X -v ON_ERROR_STOP=1 -U "$PG_USER" -d "$RESTORE_DB"
+```
 
-`polyu-http.conf` 顶层声明 `limit_req_zone $chat_limit_key zone=api_chat:10m rate=10r/m`
-（map 空键技巧：非 chat 的 /api/ 请求不计数），`polyu-tls.conf` 的 /api/ location 内
-`limit_req zone=api_chat burst=20 nodelay; limit_req_status 429;`。
-- SSE 不受影响：一次提问=一个被放行的长请求，准入时计一次，流式响应期不再计数；
-  burst=20 吸收前端自动重试+连发多轮。登录端点不必另压（应用已有失败锁定）。
-- 速率 10r/m=起步值，按实测调整。
+恢复后抽查会话、分享和文档元数据。单独核对同一时间点的对象存储、索引和未完成任务。数据库备份不包含这些服务的数据。隔离测试步骤见[本地验收](../resources/verification/polyu/README.md)。
 
-stop 端点独立桶（issue #150）：`polyu-http.conf` 另有
-`limit_req_zone $stop_limit_key zone=api_stop:10m rate=30r/m`，`polyu-tls.conf`
-同 location 内 `limit_req zone=api_stop burst=30 nodelay;`。与 chat 桶各自键控、
-互不计数——chat 桶打满时停止在途流仍可用（停止永远应比发起新流更容易）；30r/m
-宽松于 chat 但有限，真实用户单次流至多一两次停止，只有换 taskId 连喷才触顶。
+### 服务监控
+
+观察磁盘、内存和 CPU 使用量。外部探测分别检查首页和 API 响应，排除网关错误页。生产巡检、告警回执和健康观察见[发布保护](../resources/release/README.md)。
+
+### 网关限流
+
+[请求分类](nginx/polyu-http.conf)和 [TLS 网关](nginx/polyu-tls.conf)为提问和停止请求设置独立计数。提问限速为每分钟 10 次，突发上限为 20。停止限速为每分钟 30 次，突发上限为 30。超限返回 HTTP 429。单条 SSE 只在建立连接时计一次。浏览器重送会产生新的 HTTP 请求。

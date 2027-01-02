@@ -48,8 +48,6 @@
       "nodeId": "indexer-1",
       "nodeType": "indexer",
       "settings": {
-        "embeddingModel": "qwen-emb-8b",
-        "includeEnhancedContent": true,
         "metadataFields": [
           "category",
           "department"

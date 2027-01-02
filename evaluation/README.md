@@ -1,10 +1,21 @@
-# evaluation/ — 可复跑的 RAGAS 检索评测工具链
+# 检索与问答评测
 
-> 2026-09-27 首建并首次应用：以 RAGAS 四指标对 rerank 精排阶段做双臂消融
-> （58 题双语金标题集、判据预注册、簇级 bootstrap 显著性）。
-> 金标尺题集（gold 标注）、原始实验输出与实验报告属私有评测资产，不入库；
-> 本目录只包含可复跑的工具链。复现一次完整双臂消融需要自备：本地起栈、
-> 自有题集、DashScope 兼容端点 key（`BAILIAN_API_KEY` 环境变量，零明文输出）。
+本目录提供离线回归、资料采集、检索排序计算和 RAGAS 评分。完整复评需要自备题集与采集结果。经授权采集和评分时，使用隔离环境与合成或脱敏数据。金标、原始结果、账号文件和评测报告均存放在仓库之外。
+
+## 统一离线回归检查
+
+使用 Python 3.12 和 pytest 8.3.5，在仓库根目录运行以下命令。若在其他目录运行，请将脚本路径换为绝对路径。
+
+```bash
+python3 -I -B evaluation/verify_offline.py
+```
+
+入口使用当前 Python 解释器，从仓库根目录运行[已登记的 pytest 测试](verify_offline.py)，以及 `calibrate_judge_input.py selftest` 和
+`eval_probe_admin.py selftest`。子进程输出会原样显示；任一命令执行失败、pytest
+没有通过的测试，或自测汇总缺失、检查数为零、失败数非零，入口都会返回失败。
+pytest 正常退出且有通过的测试时，允许同时存在跳过或预期失败的用例。
+
+这些确定性测试仅使用本地合成夹具，无需联网、模型、服务和凭据。线上质量与生产环境需要另行验证。
 
 ## 设计要点
 
@@ -26,60 +37,61 @@
 - **召回参数**（top-k / recall-budget / rrf-k / rerank-candidate-limit / 证据闸门下限）；
 - **rerank 模型或开关**（ai.rerank.candidates / rag.rerank.enabled）。
 
-## 环境准备（一次性）
+## 环境准备
+
+标准库脚本和 RAGAS 评分脚本可以使用独立的 Python 3.11 环境。仅在需要运行 RAGAS 时安装 [固定版本依赖](requirements.txt)。以下命令从仓库根目录执行，将 `RAGAS_VENV` 设置为仓库之外的虚拟环境目录。
 
 ```bash
-# python 独立 venv（RAGAS 需要 3.10+；用 uv 拉独立解释器，不改全局）
-uv venv ~/.venvs/polyu-ragas --python 3.11
-uv pip install --python ~/.venvs/polyu-ragas/bin/python -r evaluation/requirements.txt
+uv venv "$RAGAS_VENV" --python 3.11
+uv pip install --python "$RAGAS_VENV/bin/python" -r evaluation/requirements.txt
 ```
 
-依赖合同：`evaluation/requirements.txt` 精确锁定（2026-09-27 首跑实录的独立 venv 快照，
-覆盖直接依赖 + ragas 运行时 import 链必需项；升级任何一条前先用现有 raw 复跑基线对照）：
-- python 3.11.16 / ragas **0.4.3** / langchain-openai 1.6.6 / langchain-core 1.6.5 / openai 3.3.0 / langchain-community 0.3.31
-- 裁判 LLM = DashScope 兼容端点 `qwen-plus`（temp=0）；embeddings = `text-embedding-v4`（dim 1024）
-- key：`BAILIAN_API_KEY` 环境变量传入，任何输出零明文
+评分脚本通过 DashScope 兼容端点调用 `qwen-plus` 和 `text-embedding-v4`。仅在获准发起外部调用后，从本地密钥配置为评分进程注入 `BAILIAN_API_KEY`。
 
-## 全流程（双臂消融）
+## 采集双臂数据
+
+准备隔离评测栈。将 `RAW` 指向仓库外权限受限的新目录，`EVALSET` 指向自备题集，`EVAL_BASE` 指向本地后端的 `/api/ragent` 基址。按已冻结的方案启动两臂，分别采集。在历史 rerank 对照中，关闭臂使用 `rag.rerank.enabled=false` 和 `rag.search.evidence.min-rerank-score=0`，否则启动校验会拒绝依赖精排分的证据闸门。
+
+1. 记录每臂的应用版本和配置。[export_pool.py](export_pool.py) 在本机运行，只读取名为 `polyu-pg` 的容器内由 `postgres` 访问的 `ragent` 库。先查验容器属于本次隔离栈，再运行此命令。
+2. 用 [map_gold.py](map_gold.py) 核对题集引用的文本与当次池导出一致。报告未定位的题目。
+3. 用 [collect_arms.py](collect_arms.py) 从本地的 `GET /rag/eval` 与 `POST /agent/v1/chat` 采集。将隔离测试管理员的 `user:pass` 通过受限环境变量 `EXP_CREDS` 提供给进程。采集器会复用本机的 `/tmp/polyu-exp-login.json`，每轮先确认该缓存的所属会话，避免不同账号或实例串用。首次冒烟用单独的输出目录并加 `--limit 3`。
 
 ```bash
-RAW=<raw-dir>   # 原始输出目录（不入库）
-
-# 0. 起栈（ON 臂=默认配置）。chat 链路真实 contexts 的旁路 dump 依赖实验埋点
-#    （RAG_EVAL_DUMP_FILE 门控 JSONL 追加器；埋点在实验分支，未合入主线，
-#    自有部署可加等价旁路或仅用漏斗口径）
-RAG_EVAL_DUMP_FILE=$RAW/dump-on.jsonl <start-backend.sh>
-
-# 1. 当日池导出 + gold 映射（locate 率必须 1.0，<1.0 逐题披露）
-python3 export_pool.py --out $RAW/pool-$(date +%Y%m%d).jsonl
-python3 map_gold.py --evalset <evalset.jsonl> --pool $RAW/pool-*.jsonl --out $RAW/gold-map.json
-
-# 2. 采集（题间限速 1.2s；断点续采；凭据走 EXP_CREDS）
-EXP_CREDS='<user>:<pass>' \
-python3 collect_arms.py --arm on --evalset <evalset.jsonl> --out $RAW/triples-on.jsonl
-
-# 3. 切臂重启（OFF 臂：rerank 关 + 证据闸门置 0——闸门启动守卫要求，语义等价见实验报告）
-RAG_EVAL_DUMP_FILE=$RAW/dump-off.jsonl RAG_RERANK_ENABLED=false \
-RAG_SEARCH_EVIDENCE_MIN_RERANK_SCORE=0 <start-backend.sh>
-EXP_CREDS=... python3 collect_arms.py --arm off ...
-
-# 4. 合并 + 评分（三题冒烟先行：--limit 3 / 直接对 smoke 文件跑）
-python3 build_ragas_input.py --triples $RAW/triples-on.jsonl --dump $RAW/dump-on.jsonl \
-  --evalset <evalset.jsonl> --goldmap $RAW/gold-map.json --out $RAW/ragas-input-on.jsonl
-BAILIAN_API_KEY=... ~/.venvs/polyu-ragas/bin/python score_ragas.py \
-  --input $RAW/ragas-input-on.jsonl --out $RAW/scores-full-on.jsonl
-# 抖动复评（固定 seed 抽 12 题）
-... score_ragas.py ... --out $RAW/scores-jitter-on.jsonl --sample 12 --seed 20260927
-
-# 5. 汇总（两臂×四指标 + 配对簇级 bootstrap CI + hit@10 + A5 自动对照）
-python3 summarize.py --dir $RAW --evalset <evalset.jsonl> --out $RAW/summary.json
-# 确定性排序指标（两臂 MRR/NDCG/Hit@10 + 差值 CI + 池重叠诊断；因果口径见下文）
-python3 ranking_metrics.py --dir $RAW --out $RAW/ranking.json
-# A5 人工抽检（双产物：盲评表给人工填写——不含 RAGAS 分；对账表含分数与分层，
-# 填写完成后才用。语言×臂均衡分层 n/4）
-python3 make_calibration_sheet.py --dir $RAW --n 20 \
-    --blind $RAW/calibration-blind.csv --key $RAW/calibration-key.csv
+python3 evaluation/export_pool.py --out "$RAW/pool.jsonl"
+python3 evaluation/map_gold.py --evalset "$EVALSET" --pool "$RAW/pool.jsonl" --out "$RAW/gold-map.json"
+python3 evaluation/collect_arms.py --base "$EVAL_BASE" --arm on --evalset "$EVALSET" --out "$RAW/triples-on.jsonl"
+# 切换到关闭臂并确认后端已按目标配置重启，再执行下一行。
+python3 evaluation/collect_arms.py --base "$EVAL_BASE" --arm off --evalset "$EVALSET" --out "$RAW/triples-off.jsonl"
 ```
+
+## 合并输入、评分和汇总
+
+当前检出的 [RAG 聊天链路](../rag/src/main/java/com/nageoffer/ai/ragent/rag/service/pipeline/StreamChatPipeline.java)可通过 `RAG_EVAL_DUMP_FILE` 生成上下文事件。该变量会启用包含原文的明文转储，只用于隔离合成夹具。Agent 采集器调用的是另一条链路。为 Agent 数据准备同一链路、版本和时间窗的转储，或使用空的转储文件，读取标注为 `funnel_fallback` 的检索漏斗上下文。两种来源应分别报告。
+
+准备每臂的 `triples-`、`dump-` 文件与同次采集所用的 gold 映射。以下命令可复用已采集的输入。评分前先核对 `contexts_source` 计数，确保符合评测口径。没有评分预算时仍可运行确定性排序汇总。
+
+```bash
+for arm in on off; do
+  python3 evaluation/build_ragas_input.py --triples "$RAW/triples-$arm.jsonl" \
+    --dump "$RAW/dump-$arm.jsonl" --evalset "$EVALSET" \
+    --goldmap "$RAW/gold-map.json" --out "$RAW/ragas-input-$arm.jsonl"
+done
+python3 evaluation/ranking_metrics.py --dir "$RAW" --evalset "$EVALSET" --out "$RAW/ranking.json"
+```
+
+```bash
+for arm in on off; do
+  "$RAGAS_VENV/bin/python" evaluation/score_ragas.py --input "$RAW/ragas-input-$arm.jsonl" \
+    --out "$RAW/scores-full-$arm.jsonl" --tag full
+  "$RAGAS_VENV/bin/python" evaluation/score_ragas.py --input "$RAW/ragas-input-$arm.jsonl" \
+    --out "$RAW/scores-jitter-$arm.jsonl" --sample 12 --seed 20260927 --tag jitter
+done
+python3 evaluation/summarize.py --dir "$RAW" --evalset "$EVALSET" --out "$RAW/summary.json"
+python3 evaluation/make_calibration_sheet.py --dir "$RAW" --n 20 \
+  --blind "$RAW/calibration-blind.csv" --key "$RAW/calibration-key.csv"
+```
+
+将盲评表交给人工审核，填写后再用含分数和分层的对账表核对。
 
 ## A5 裁判校准：一致率口径与 kappa 扩样边界
 
@@ -112,7 +124,7 @@ python3 make_calibration_sheet.py --dir $RAW --n 20 \
 | `profile_assertion/` | 轨迹「调用画像」断言面（judge-free）：`profile_assertor.py` 纯函数比对器（blocks JSON × expected_tool_profile 四要素）+ `sampler.py`（login→/agent/v1/chat 空会话采样→finish.messageId 锚点，批2 live 轮用）+ `replay.py`（本地库历史 run 回放）；合成夹具确定性测试进 CI（backend.yml，零 LLM/零 DB/零 secret），私有题集 gitignored 不入仓——模块文档见 `profile_assertion/` 各脚本 docstring |
 | `gate_votes/` | 门轮（gate round，见下文该节）里不可答面题的聚合器：`gate_votes.py` 在判据求值之前断言每一遍有效票正好 48（16 题 × 3 个重复号），不足即停（退出码 3、报告写明实际有效票数、不出判定行）；INVALID 票单列、不计入有效票；判分器出错进停止规则并留痕。纯标准库、零 LLM/零网络；`fixtures/` 是两份合成对照（零有效票负对照、48 有效票正对照），`test_gate_votes.py` 是确定性测试——契约见脚本 docstring 与下文「门轮有效票断言」节 |
 | `calibrate_judge_input.py` | #580 准备：从未校准判分输入件生成受信日校准件（逐行 HKT 受信日、`answer_transform=strip_citations+strip_asof`），并离线校验判分输入锁（锁键 + 登记变换重算）；报告 `scope=input_contract_only`，不是质量判定。纯标准库、零 LLM/零网络/零库 |
-| `eval_probe_admin.py` | #580 准备：本地隔离评测栈（仅 `127.0.0.1:5434` 的 `polyu-pg`）测试账号的既有 `admin`/`user` 角色授予与回滚；不改生产权限模型、不打印凭据 |
+| `eval_probe_admin.py` | #580 准备：本地隔离评测栈（仅限通过绑定校验的 `polyu-pg`）测试账号的既有 `admin`/`user` 角色授予与回滚；不改生产权限模型、不打印凭据 |
 
 ## 门轮有效票断言（gate_votes）
 
@@ -153,42 +165,38 @@ python3 evaluation/gate_votes/gate_votes.py \
 
 本地跑测试（只需 pytest）：`python3 -m pytest evaluation/gate_votes/ -q`。
 
-## #580 判分输入两处未决项的离线准备
+## 判分输入的离线校准
 
-旧 #580 仍停窗，本节只是续测前的离线准备：不启动门轮、不发模型请求、不改生产配置或默认行为。两处未决项
-（评测检索漏斗端点 `/rag/eval` 要管理员角色而探针号是 `role=user`；受信日校准件没有出件脚本、判分输入锁
-只认 `strip_citations` 一种变换）的做法如下：
+以下脚本用于准备隔离评测的测试角色和输入校准件。输入合同校验通过后，质量判定仍按原评测方案进行。
 
 1. **评测端点管理员权限（仅本地隔离评测栈的测试账号）**：沿用仓库既有角色模型（`t_user.role` 的
    `admin`/`user`，`SaTokenStpInterfaceImpl` 每请求现读），不新增权限机制、不改 `SaTokenConfig` 管理面
    清单、不改生产业务权限模型。`eval_probe_admin.py` 只操作本地隔离评测栈容器 `polyu-pg`（执行前用
-   `docker inspect` 核对端口绑定必须是 `127.0.0.1:5434`，否则拒绝），授予与回滚幂等；角色现读，改完下一条
-   请求生效，无需重启或重新登录。回滚把测试账号改回 `user`：
+   `docker inspect` 核对端口与回环地址是否符合[脚本限定的绑定](eval_probe_admin.py)，否则拒绝），授予与回滚幂等；角色现读，改完下一条
+   请求生效，无需重启或重新登录。将 `PROBE_ACCOUNT_JSON` 指向隔离栈的测试账号 JSON。回滚把账号改回 `user`。
 
    ```bash
-   python3 -I -B evaluation/eval_probe_admin.py grant \\
-       --probe-account-json research/longrun-20261125/notes/smoke-596/probe-account.json
-   python3 -I -B evaluation/eval_probe_admin.py revoke \\
-       --probe-account-json research/longrun-20261125/notes/smoke-596/probe-account.json
+   python3 -I -B evaluation/eval_probe_admin.py grant \
+       --probe-account-json "$PROBE_ACCOUNT_JSON"
+   python3 -I -B evaluation/eval_probe_admin.py revoke \
+       --probe-account-json "$PROBE_ACCOUNT_JSON"
    ```
 
-2. **受信日校准件出件与判分输入锁**：`calibrate_judge_input.py` 从 `build_judge_input.py build` 的未校准
-   输入件出发，逐行以 `collected_at` 的 HKT 日期为受信日，按既有 `calibrate_asof.py` 口径剥「同时含受信
+2. **受信日校准件出件与判分输入锁**：`calibrate_judge_input.py` 读取既有未校准输入件，逐行以 `collected_at` 的 HKT 日期为受信日，并剥除「同时含受信
    日期原文与 as-of 标记词」的句子，输出 `…-calib.jsonl`（`answer_transform=strip_citations+strip_asof`、
    `trusted_date`、`asof_stripped`；`answer_raw` 保留不动）。`lock-check` 按登记变换从 `answer_raw` +
    `collected_at` 重算，核对同臂采集件的 `q_id/task_id/collected_at/answer_raw` 与 `answer`，报告固定
    `scope=input_contract_only`、`is_quality_or_acceptance_verdict=false`；退出码 `0=LOCK_OK`、`3=STOPPED`。
-   旧 #580 冻结件（`research/gate-kb-evidence-20261125/` 的脚本与 `FREEZE.txt`）不改；续测须另立新合同、
-   重新冻结并把校准件纳入来源清单。
+   续测使用新的运行合同和来源清单，并保留已有冻结文件。
 
    ```bash
-   python3 -I -B evaluation/calibrate_judge_input.py calibrate \\
-       --input runs/off/ragas-input/ragas-input-off-p1.jsonl \\
+   python3 -I -B evaluation/calibrate_judge_input.py calibrate \
+       --input runs/off/ragas-input/ragas-input-off-p1.jsonl \
        --out runs/off/ragas-input/ragas-input-off-p1-calib.jsonl
-   python3 -I -B evaluation/calibrate_judge_input.py lock-check \\
-       --results runs/off/evalset/evalset-off-p1.jsonl \\
-       --input runs/off/ragas-input/ragas-input-off-p1.jsonl \\
-       --calib runs/off/ragas-input/ragas-input-off-p1-calib.jsonl \\
+   python3 -I -B evaluation/calibrate_judge_input.py lock-check \
+       --results runs/off/evalset/evalset-off-p1.jsonl \
+       --input runs/off/ragas-input/ragas-input-off-p1.jsonl \
+       --calib runs/off/ragas-input/ragas-input-off-p1-calib.jsonl \
        --out /tmp/judge-input-lock-off-p1.json
    ```
 
@@ -197,28 +205,9 @@ python3 evaluation/gate_votes/gate_votes.py \
 `evaluation/redteam/corpus_precheck.py`（#649）承担；其报告同样固定 `scope=input_contract_only`，只表示输入
 合同相容，不是质量或验收判定。
 
-## 统一离线回归检查
-
-使用 Python 3.12 和 pytest 8.3.5，在仓库根目录运行以下命令。若在其他目录运行，请将脚本路径换为绝对路径。
-
-```bash
-python3 -I -B evaluation/verify_offline.py
-```
-
-入口使用当前 Python 解释器，从仓库根目录依次运行 `profile_assertion/` 与
-`gate_votes/` 的 pytest 测试，以及 `calibrate_judge_input.py selftest` 和
-`eval_probe_admin.py selftest`。子进程输出会原样显示；任一命令执行失败、pytest
-没有通过的测试，或自测汇总缺失、检查数为零、失败数非零，入口都会返回失败。
-pytest 正常退出且有通过的测试时，允许同时存在跳过或预期失败的用例。
-
-这些确定性测试仅使用本地合成夹具，无需联网、模型、服务和凭据。线上质量与生产环境需要另行验证。
-
 ## 采集面口径（重要）
 
-chat 链路（生产 agent）检索面 ≠ /rag/eval 漏斗：前者多 KB-only 意图过滤、
-歧义引导门、agent 查询收窄（可多次 search_knowledge）与检索合成 LLM 步骤。
-本层 contexts 主口径 = **旁路 dump 的 chat 链路真实 chunk**（build_ragas_input
-时间窗关联），漏斗 contexts 仅作回退与过程指标。file:line 证据见实验报告（不入库）。
+Agent 聊天可以按意图过滤知识库、处理歧义并收窄查询，一轮可能多次调用 `search_knowledge`。检索漏斗 `/rag/eval` 用于观察检索过程。有匹配的聊天转储时，合并器按采集时间窗匹配上下文。漏斗回退行始终标注 `funnel_fallback`，报告时保留来源。
 
 ## A/B 对照的因果口径（重要）
 

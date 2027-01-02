@@ -8,21 +8,45 @@
 - 重大改动（新模块、依赖引入、破坏性变更）请先开 issue 讨论，避免返工。
 - 提交前请确认没有重复的 issue / PR。
 
+## 产品约束
+
+界面与回答需兼顾中英文用户。保留官方来源引用、证据不足时的拒答、分享撤销和访客限额。涉及界面时同时检查键盘操作与移动端布局。示例使用脱敏或合成数据。
+
 ## 本地开发
 
-环境要求：JDK 17、Node.js 20+。环境与启动配置参见 [README](./README.md)「快速开始」与 `bootstrap/src/main/resources/application.yaml`；本地中间件编排见 `resources/docker/`。
+后端使用 JDK 17。前端建议使用与 CI 一致的 Node.js 24 系列，至少 24.15.0，以满足 [jsdom 的版本要求](frontend/package-lock.json)。项目介绍见 [自行运行](README.zh-CN.md#自行运行) 或 [Running it yourself](README.md#running-it-yourself)。
+
+### 后端
+
+从仓库根目录执行一个无需中间件的测试类。用 `-am` 同时构建依赖模块。检查输出中 `AgentTraceScenarioTest` 实际执行的用例数和结果。
 
 ```bash
-# 后端构建与单元测试（纯单元测试，无需任何 API key / 中间件）
-./mvnw test
-
-# 跑单个测试类（多模块场景须带 -am 与 failIfNoSpecifiedTests，与 CI 口径一致）
 ./mvnw -pl agent -am test -Dtest=AgentTraceScenarioTest -Dsurefire.failIfNoSpecifiedTests=false
-
-# 前端检查（与 CI 前端门同口径）
-cd frontend && npm ci
-npm run lint && npm run test && npm run build
 ```
+
+要复现 CI 的单元测试，请使用[后端工作流](.github/workflows/backend.yml)中 `Unit quality gate` 的完整命令，包括排除参数。直接运行 `./mvnw test` 还会选中需要 PostgreSQL、Redis、Milvus 或真实模型访问的集成测试。运行前核对[测试环境说明](rag/src/test/resources/application.yaml)，避免无意发起外部请求。
+
+本地启动前按[应用配置](bootstrap/src/main/resources/application.yaml)准备[中间件](resources/docker/)和[数据库](resources/database/README.md)，并通过本地环境提供需要的模型与存储配置。本地配置和密钥留在仓库之外。首次运行或修改其他后端模块后，先安装依赖构件，再启动 bootstrap。
+
+```bash
+./mvnw -pl bootstrap -am install -DskipTests
+./mvnw -pl bootstrap spring-boot:run
+```
+
+### 前端
+
+按[前端测试说明](frontend/TESTING.md)安装依赖、运行检查或调试 API 代理。CI 的具体步骤见[前端工作流](.github/workflows/frontend.yml)。
+
+### 文档
+
+在仓库根目录运行以下离线检查。需要 Python 3.9 或更高版本。新增文件加入 Git 索引后才会纳入检查。
+
+```bash
+python3 -B -m unittest discover -s .github/checks
+python3 -B .github/checks/documentation.py
+```
+
+文档工作流 `.github/workflows/documentation.yml` 检查公开 Markdown 的本地链接、图片与标题锚点，跳过示例语料和测试夹具。检查器还会对照前端脚本和部署配置，核对两份 README、贡献指南、前端测试指南、PDF 示例、版本索引及部署指南中的 npm 命令和 `*_ENABLED` 名称。输出中的 `findings` 给出文件、行号与类别，`unavailable` 列出缺失或无法读取的输入。任一列表非空都会使检查失败。外部网址需另行验证。
 
 ## Pull Request 要求
 
