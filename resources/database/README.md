@@ -2,10 +2,10 @@
 
 ## 全量初始化
 
-- `schema_pg.sql`：最新版本的完整表结构
-- `init_data_pg.sql`：最新版本的初始化数据
+- [schema_pg.sql](schema_pg.sql) 是当前检出的完整表结构。
+- [init_data_pg.sql](init_data_pg.sql) 是对应的初始化数据。
 
-新环境直接按顺序执行这两个文件，不需要再执行历史升级脚本
+在空的 PostgreSQL 16 数据库中按上述顺序执行，确认 pgvector 可用。使用[部署 Compose](../../deploy/polyu-prod.compose.yaml)时，PostgreSQL 只在空数据卷首启运行这两份文件。
 
 ## 增量升级
 
@@ -16,13 +16,13 @@
 - 默认格式：`yyMMdd_变更含义.sql`
 - 同一天有多个脚本时：`yyMMdd_两位顺序号_变更含义.sql`
 
-已有环境从「未执行过的最旧脚本」起按文件名顺序逐个执行，不合并过程脚本。后续正式版本在 `upgrades/` 下新建对应目录并继续使用相同的命名规则
+已有环境先核实当前结构、已执行清单和目标应用版本。从最旧的待执行版本目录开始，按文件名顺序逐个运行适用的升级脚本，用 `psql -X -v ON_ERROR_STOP=1 -f` 在首个错误处停止。生产升级命令见[部署指南](../../deploy/README.md#数据库升级新环境首启外)。
 
 已经对外提供或被其他开发者执行过的升级脚本保持原目录原名不变，新的数据库变更继续在现行目录追加独立脚本
 
 ## 长期记忆确认
 
-`270101_agent_memory_forget_confirmation.sql` 为消息增加确认状态和目标 ID 两列，为现役游标增加遗忘边界列。部分索引覆盖有确认状态或目标 ID 的消息。新库由 `schema_pg.sql` 建好这些结构。已有库先核验 `261019_agent_memory_cursor.sql` 定义的现役游标和记忆来源字段。
+[确认功能升级脚本](upgrades/v2.0.0/270101_agent_memory_forget_confirmation.sql) 为消息增加确认状态和目标 ID 两列，为现役游标增加遗忘边界列。部分索引覆盖有确认状态或目标 ID 的消息。新库由 `schema_pg.sql` 建好这些结构。已有库先核验[游标升级脚本](upgrades/v2.0.0/261019_agent_memory_cursor.sql)定义的现役游标和记忆来源字段。
 
 ### 施加与核验
 

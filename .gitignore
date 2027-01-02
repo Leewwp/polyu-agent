@@ -59,6 +59,7 @@ docs/temp
 # 开发流程内部文档与 AI 协作配置
 .claude/
 /CLAUDE.md
+/AGENTS.md
 /docs/agents/
 
 # 内部项目文档：规划、阶段审计、检查点报告

@@ -1,113 +1,33 @@
-# 快速测试指南
+# 前端开发与测试
 
-> **〔本项目注记〕以下为上游 ragent 原文档，保留作对照。与本仓实际的三处差异：① 后端端口为 **9090**（非 8080），代理目标以 `frontend/vite.config.ts` 现值为准；② 文中机器路径为上游作者环境；③ **不要使用 `pkill -f`**——按本仓进程纪律先 `lsof -ti :<端口>` 精确定位再按 PID 结束，宽模式匹配会误杀无关长跑进程。
+## 安装与检查
 
-## 问题：No static resource api/ragent/knowledge-base
+建议使用 Node.js 24.15.0 或更高的 24.x 版本。以下命令从仓库根目录开始。`npm ci` 会按[锁文件](package-lock.json)重新安装依赖。
 
-### 原因
-前端开发环境需要配置代理，将API请求转发到后端服务器。
-
-### 解决方案
-
-已在 `vite.config.ts` 中添加代理配置：
-
-```typescript
-server: {
-  port: 5173,
-  proxy: {
-    "/api": {
-      target: "http://localhost:8080",
-      changeOrigin: true,
-      secure: false
-    }
-  }
-}
-```
-
-### 测试步骤
-
-#### 1. 确认后端服务运行
 ```bash
-curl http://localhost:8080/api/ragent/knowledge-base
-# 应该返回：{"code":"A000001","message":"未登录或登录已过期",...}
-# 这说明后端服务正常，只是需要登录
+cd frontend
+npm ci
+npm run typecheck
+npm run lint
+npm test
+npm run check:waitfor
+npm run build
 ```
 
-#### 2. 重启前端开发服务器
-```bash
-cd /Users/machen/workspace/nageoffer/ragent/frontend
+上述命令覆盖类型、代码规范、单元测试、异步断言检查与生产构建。依赖审计另见[前端工作流](../.github/workflows/frontend.yml)。
 
-# 停止旧的服务器（如果有）
-pkill -f "vite"
+在 `frontend/` 下只运行站点静态资源测试时，用 `npm test -- src/staticPublicAssets.test.ts`。确认测试报告列出该文件且用例通过。
 
-# 启动新的服务器
-npm run dev
-```
+## 联调后端
 
-#### 3. 访问前端
-打开浏览器访问：http://localhost:5173 或 http://localhost:5174
+按[贡献指南](../CONTRIBUTING.md#后端)准备后端。在 `frontend/` 下执行 `npm run dev`，打开 Vite 输出的本地地址。
 
-#### 4. 登录测试
-1. 使用管理员账号登录（role='admin'）
-2. 点击左侧边栏底部的用户头像
-3. 选择"管理后台"
-4. 进入知识库管理页面
+[开发代理](vite.config.ts)把 `/api` 请求转发到配置的后端地址，保留完整路径。[后端配置](../bootstrap/src/main/resources/application.yaml)的上下文路径为 `/api/ragent`。例如浏览器请求 `/api/ragent/knowledge-base` 时，后端应收到同一路径。使用具备相应权限的测试账号，在网络面板确认请求与返回内容。
 
-#### 5. 测试知识库功能
-- 点击"新建知识库"
-- 填写表单：
-  - 名称：测试知识库
-  - Embedding模型：text-embedding-v3
-  - Collection名称：test_kb
-- 点击创建
+| 现象 | 核对项 |
+| --- | --- |
+| 连接被拒绝 | 确认目标后端正在运行，代理目标与实际监听端口一致。 |
+| 返回 HTML 或找不到资源 | 检查 `VITE_API_BASE_URL` 与请求路径，确保 `/api/ragent` 只出现一次。修改代理配置后重启自己的 Vite 实例。 |
+| 提示未登录或无权限 | 确认当前账号有访问权限，并通过同一开发地址登录。检查响应中的业务状态。 |
 
-### 常见问题
-
-**Q: 端口被占用怎么办？**
-A: Vite会自动尝试下一个端口（5174、5175...）
-
-**Q: 代理不生效？**
-A: 确保重启了开发服务器，配置修改后需要重启
-
-**Q: 后端API返回401？**
-A: 正常现象，需要先登录获取token
-
-**Q: 如何创建管理员账号？**
-A: 在数据库中手动设置用户的role字段为'admin'：
-```sql
-UPDATE t_user SET role = 'admin' WHERE username = 'your_username';
-```
-
-### API路径说明
-
-| 前端请求 | 代理后 | 后端实际路径 |
-|---------|--------|-------------|
-| /api/ragent/knowledge-base | http://localhost:8080/api/ragent/knowledge-base | /knowledge-base (context-path已包含/api/ragent) |
-
-### 网络请求检查
-
-打开浏览器开发者工具（F12）-> Network标签，查看请求：
-
-**正常情况：**
-- Request URL: http://localhost:5173/api/ragent/knowledge-base
-- Status: 200 OK 或 401 Unauthorized（未登录）
-- Response: JSON格式数据
-
-**异常情况：**
-- Status: 404 Not Found
-- Response: "No static resource..."
-- 解决：检查代理配置，重启开发服务器
-
-### 当前状态
-
-✅ 后端服务运行中：http://localhost:8080
-✅ 前端服务运行中：http://localhost:5174
-✅ 代理配置已添加
-✅ 可以开始测试
-
-### 下一步
-
-1. 登录系统
-2. 进入管理后台
-3. 测试知识库CRUD功能
-4. 如有问题，查看浏览器控制台和Network标签
+在启动终端按 Ctrl+C 即可停止自己的开发服务器。

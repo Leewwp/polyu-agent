@@ -1,287 +1,52 @@
-# PDF文档摄取完整示例
+# 用 PDF 验证摄取流水线
 
-本文档演示如何使用 **nextNodeId** 创建PDF摄取流水线并上传文档。
+在隔离的开发环境创建一条流水线，上传一个可公开使用的测试 PDF，再按任务 ID 查看分块结果。示例需要 Bash、curl、jq 和已获授权的测试账号。流水线会写入数据，模型增强和向量化可能调用外部服务。执行前确认模型配置、费用授权与测试索引。
 
-## 📋 流程说明
+## 1. 准备请求
 
-```
-上传PDF → fetcher-1 → parser-1 → enhancer-1 → chunker-1 → indexer-1
-          (获取)     (解析)     (AI增强)    (分块)      (向量化)
-```
+从仓库根目录进入 `docs/examples`。按测试环境调整 [流水线定义](pdf-pipeline-request.json) 的增强模型和分块参数。直接上传时，核对应用的默认向量配置，使用独立测试库和索引。节点按 `nextNodeId` 连接，依次获取文件、解析、增强、分块和索引。每个节点的 `nodeId` 唯一，最后一个节点没有后继。避免环路与指向不存在节点的引用。
 
-**架构特点**：
-- ✅ 使用 `nextNodeId` 明确连线关系
-- ✅ 链式执行，简单清晰
-- ✅ 自动检测循环依赖
+在同一个 Bash 会话中运行下面的命令。`API_BASE` 指向隔离后端的 `/api/ragent`，末尾不加斜杠。`COOKIE_FILE` 指向该测试环境的 curl Cookie 文件，`PDF_FILE` 指向测试 PDF。用具备摄取权限的账号，不要把会话信息放入仓库或命令历史。
 
----
-
-## 🚀 完整操作步骤
-
-### Step 1: 创建流水线
-
-**请求**:
 ```bash
-curl -X POST "http://localhost:8080/api/ragent/ingestion/pipelines" \
-  -H "Content-Type: application/json" \
-  -d @pdf-pipeline-request.json
+cd docs/examples
+set -euo pipefail
+: "${API_BASE:?请指定测试环境的 API 根地址}"
+: "${COOKIE_FILE:?请指定测试环境的 Cookie 文件路径}"
+: "${PDF_FILE:?请指定测试 PDF 路径}"
+test -r "$COOKIE_FILE"
+test -r "$PDF_FILE"
 ```
 
-**请求体** (`pdf-pipeline-request.json`):
+## 2. 创建流水线
 
-**说明**:
-- `nextNodeId`: 指向下一个要执行的节点
-- 最后一个节点 (indexer-1) 不需要 `nextNodeId` 字段
-- 引擎自动找到起始节点（没有被引用的节点）
+服务返回的业务码 `code` 为字符串 `"0"` 时，读取 `data.id`。保留字符串格式以免丢失精度。重复执行会再次发起创建请求。已有流水线时可直接设置 `PIPELINE_ID` 并跳到下一步。
 
-**响应**:
-```json
-{
-  "success": true,
-  "data": {
-    "id": 1,
-    "name": "pdf-ingestion-pipeline",
-    "description": "PDF文档摄取流水线 - 解析、AI增强、分块、向量化",
-    "nodeCount": 5
-  }
-}
-```
-
----
-
-### Step 2: 上传PDF文档
-
-**请求**:
 ```bash
-curl -X POST "http://localhost:8080/api/ragent/ingestion/tasks/upload" \
-  -F "pipelineId=1" \
-  -F "file=@/path/to/your/document.pdf" \
-  -F "metadata={\"category\":\"manual\",\"department\":\"IT\"}"
+PIPELINE_ID=$(curl -fsS -b "$COOKIE_FILE" "$API_BASE/ingestion/pipelines" \
+  -H 'Content-Type: application/json' --data-binary @pdf-pipeline-request.json |
+  jq -er 'select(.code == "0") | .data.id | strings | select(length > 0)')
 ```
 
-**说明**:
-- `file`: 本地PDF文件路径
-- `metadata`: 自定义元数据（可选）
-- `pipelineId`: 第一步返回的流水线 ID（若已设置默认流水线可省略）
+## 3. 上传文件
 
-**响应**:
-```json
-{
-  "success": true,
-  "data": {
-    "taskId": 123,
-    "status": "RUNNING",
-    "pipelineId": 1
-  }
-}
-```
+`pipelineId` 是必需的请求参数，文件字段名为 `file`。上传接口直接返回执行结果。任务 ID 位于 `data.taskId`。
 
----
-
-### Step 3: 查看任务状态
-
-**请求**:
 ```bash
-curl "http://localhost:8080/api/ragent/ingestion/tasks/123"
+TASK_ID=$(curl -fsS -b "$COOKIE_FILE" \
+  "$API_BASE/ingestion/tasks/upload?pipelineId=$PIPELINE_ID" -F "file=@$PDF_FILE" |
+  jq -er 'select(.code == "0") | .data.taskId | strings | select(length > 0)')
 ```
 
-**响应（执行中）**:
-```json
-{
-  "success": true,
-  "data": {
-    "taskId": 123,
-    "pipelineId": 1,
-    "status": "RUNNING",
-    "startTime": "2026-01-22T14:30:00"
-  }
-}
-```
+## 4. 核对结果
 
-**响应（完成）**:
-```json
-{
-  "success": true,
-  "data": {
-    "taskId": 123,
-    "pipelineId": 1,
-    "status": "COMPLETED",
-    "startTime": "2026-01-22T14:30:00",
-    "completeTime": "2026-01-22T14:30:45",
-    "chunks": 35
-  }
-}
-```
-
----
-
-## 🎯 节点连线说明
-
-### 核心概念
-
-**nextNodeId**: 下一个节点ID
-- 每个节点通过 `nextNodeId` 指向下一个要执行的节点
-- 最后一个节点不需要设置 `nextNodeId`
-- 形成链式执行: A → B → C → D
-
-**执行流程**:
-1. 引擎自动找到起始节点（fetcher-1，没有被任何节点引用）
-2. 执行 fetcher-1，完成后查看 `nextNodeId`
-3. 执行 parser-1，完成后查看 `nextNodeId`
-4. 依次执行后续节点，直到没有 `nextNodeId`
-
----
-
-## 📊 配置字段说明
-
-### NodeConfig 字段
-
-| 字段 | 类型 | 必填 | 说明 |
-|------|------|------|------|
-| `nodeId` | String | ✅ | 节点唯一ID |
-| `nodeType` | String | ✅ | 节点类型 (FETCHER/PARSER/ENHANCER等) |
-| `nextNodeId` | String | - | 下一个节点ID（最后一个节点不需要） |
-| `settings` | Object | - | 节点配置 |
-| `condition` | String | - | 条件表达式 |
-
----
-
-## ⚠️ 常见错误
-
-### 错误1: 循环依赖
-
-```json
-{
-  "nodes": [
-    {"nodeId": "a", "nextNodeId": "b"},
-    {"nodeId": "b", "nextNodeId": "c"},
-    {"nodeId": "c", "nextNodeId": "a"}  // ❌ 循环!
-  ]
-}
-```
-
-**错误信息**:
-```
-Pipeline contains cycle: a
-```
-
-### 错误2: 引用不存在的节点
-
-```json
-{
-  "nodes": [
-    {"nodeId": "parser-1", "nextNodeId": "enhancer-999"}  // ❌ 节点不存在
-  ]
-}
-```
-
-**错误信息**:
-```
-Next node not found: enhancer-999 referenced by parser-1
-```
-
-### 错误3: 没有起始节点
-
-```json
-{
-  "nodes": [
-    {"nodeId": "a", "nextNodeId": "b"},
-    {"nodeId": "b", "nextNodeId": "a"}  // ❌ 所有节点都被引用
-  ]
-}
-```
-
-**错误信息**:
-```
-No start node found in pipeline
-```
-
----
-
-## 🧪 快速测试脚本
-
-**完整自动化测试**:
 ```bash
-#!/bin/bash
-
-API_BASE="http://localhost:8080/api/ragent"
-
-# 1. 创建流水线
-echo "📝 Creating pipeline..."
-PIPELINE_RESPONSE=$(curl -s -X POST "${API_BASE}/ingestion/pipelines" \
-  -H "Content-Type: application/json" \
-  -d @pdf-pipeline-request.json)
-
-PIPELINE_ID=$(echo $PIPELINE_RESPONSE | jq -r '.data.id')
-echo "✅ Pipeline created: ID=${PIPELINE_ID}"
-
-# 2. 上传PDF
-echo "📤 Uploading PDF..."
-TASK_RESPONSE=$(curl -s -X POST "${API_BASE}/ingestion/tasks/upload" \
-  -F "file=@test.pdf" \
-  -F "metadata={\"test\":true}")
-
-TASK_ID=$(echo $TASK_RESPONSE | jq -r '.data.taskId')
-echo "✅ Task created: ID=${TASK_ID}"
-
-# 3. 等待完成
-echo "⏳ Waiting for completion..."
-while true; do
-  STATUS_RESPONSE=$(curl -s "${API_BASE}/ingestion/tasks/${TASK_ID}")
-  STATUS=$(echo $STATUS_RESPONSE | jq -r '.data.status')
-
-  if [ "$STATUS" == "COMPLETED" ]; then
-    echo "✅ Task completed!"
-    break
-  elif [ "$STATUS" == "FAILED" ]; then
-    echo "❌ Task failed!"
-    exit 1
-  fi
-
-  sleep 2
-done
-
-# 4. 查看结果
-echo "📊 Task summary:"
-echo $STATUS_RESPONSE | jq '.data'
-
-echo "📋 Node details:"
-curl -s "${API_BASE}/ingestion/tasks/${TASK_ID}/nodes" | jq '.data[] | {nodeType, status, durationMs}'
-
-echo "🎉 Test completed successfully!"
+curl -fsS -b "$COOKIE_FILE" "$API_BASE/ingestion/tasks/$TASK_ID" |
+  jq -e 'select(.code == "0") | .data | {id, status, chunkCount, errorMessage}'
+curl -fsS -b "$COOKIE_FILE" "$API_BASE/ingestion/tasks/$TASK_ID/nodes" |
+  jq -e 'select(.code == "0") | .data'
 ```
 
----
+状态为 `completed` 时，核对 `chunkCount` 和节点记录。`failed` 时查看 `errorMessage` 和失败节点。`pending` 或 `running` 表示尚未结束。若创建或上传未返回 ID，先查业务错误、权限与实际任务列表，避免重复写入。
 
-## 📝 一键创建命令
-
-**简化版（单行）**:
-```bash
-curl -X POST "http://localhost:8080/api/ragent/ingestion/pipelines" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "pdf-pipeline",
-    "description": "PDF摄取流水线",
-    "nodes": [
-      {"nodeId": "fetcher-1", "nodeType": "FETCHER", "nextNodeId": "parser-1"},
-      {"nodeId": "parser-1", "nodeType": "PARSER", "settings": {"rules": [{"mimeType": "PDF"}]}, "nextNodeId": "enhancer-1"},
-      {"nodeId": "enhancer-1", "nodeType": "ENHANCER", "settings": {"modelId": "qwen-max", "tasks": [{"type": "CONTEXT_ENHANCE"}]}, "nextNodeId": "chunker-1"},
-      {"nodeId": "chunker-1", "nodeType": "CHUNKER", "settings": {"strategy": "FIXED_SIZE", "chunkSize": 512, "overlapSize": 128}, "nextNodeId": "indexer-1"},
-      {"nodeId": "indexer-1", "nodeType": "INDEXER", "settings": {"collectionName": "pdf_documents", "includeEnhancedContent": true}}
-    ]
-  }'
-```
-
----
-
-## 📚 相关文档
-
-- [配置指南](../ingestion-pipeline-config-guide.md)
-- [执行示例](../pipeline-execution-guide.md)
-- [领域提示词库](../domain-specific-prompts-guide.md)
-
----
-
-**创建时间**: 2026-01-22
-**更新时间**: 2026-01-22
-**维护者**: RAGent Team
+接口定义见 [流水线控制器](../../rag/src/main/java/com/nageoffer/ai/ragent/ingestion/controller/IngestionPipelineController.java) 和 [任务控制器](../../rag/src/main/java/com/nageoffer/ai/ragent/ingestion/controller/IngestionTaskController.java)。前端请求示例见 [ingestionService.ts](../../frontend/src/services/ingestionService.ts)。
