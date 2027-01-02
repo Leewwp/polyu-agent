@@ -5,7 +5,6 @@
 # - 不放上游整合测试（@SpringBootTest 全家桶 + 真实 API 依赖类）——上游测试仅作本地
 #   环境健康检查（rag 测试隔离层 application.yaml 注明 9 个具名例外：4 个需 Milvus
 #   服务器、5 个需上游演示知识库数据）；
-# - 分支保护 / required checks / PR 制暂未启用（按需配置）。
 name: backend
 
 on:
@@ -41,18 +40,10 @@ jobs:
           -Dsurefire.failIfNoSpecifiedTests=false
           -Dtest='!RagentCoreApplicationTests,!MinerUPdfUploadFlowTest,!IntentTreeServiceTests,!SimpleIntentClassifierTests,!VectorTreeIntentClassifierTests,!SiliconFlowEmbeddingServiceTests,!MultiQuestionRewriteServiceTests,!QueryRewriteTests,!ConversationMessageServiceTests,!InvoiceIndexDocumentTests,!MilvusCollectionTests,!WebSearchChannelLiveTest,!NewsQueryServiceTests'
 
-      # #488 T3：轨迹调用画像断言器确定性测试（脱敏合成夹具；断言器本体纯
-      # 标准库，零 secret/零 DB/零 LLM/零网络）。pytest 仅作测试运行器现场
-      # 安装，不入 evaluation/requirements.txt（评测依赖管理面零增量）。
-      # 版本钉死 8.3.5（本地基线验证版本）：不钉版时上游每次发版都可能改变
-      # 收集/断言行为，质量门会出现零代码变更的无码漂移红。
-      # #578/#599：门轮有效票聚合器（evaluation/gate_votes/）的确定性测试与上面同类
-      # （聚合器本体纯标准库，夹具为合成判分行、无题面，零 secret/零 DB/零 LLM/零网络），
-      # 同一步一并进本门。
-      - name: Evaluation deterministic tests (profile assertion + gate votes; synthetic fixtures, zero LLM/DB)
+      - name: Offline evaluation checks (synthetic fixtures, no external services)
         run: |
           python3 -m pip install --disable-pip-version-check --quiet pytest==8.3.5
-          python3 -m pytest evaluation/profile_assertion/ evaluation/gate_votes/ -q
+          python3 -I -B evaluation/verify_offline.py
 
       - name: Package (skip tests)
         run: ./mvnw -DskipTests package

@@ -27,7 +27,12 @@ def run_pytest() -> int:
 
     results = RequirePassingTest()
     status = pytest.main(
-        ["evaluation/profile_assertion/", "evaluation/gate_votes/", "-q"],
+        [
+            "evaluation/profile_assertion/",
+            "evaluation/gate_votes/",
+            "evaluation/trace_integrity/",
+            "-q",
+        ],
         plugins=[results],
     )
     if status == pytest.ExitCode.OK and not results.passed:
