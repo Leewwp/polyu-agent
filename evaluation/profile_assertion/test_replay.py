@@ -97,6 +97,38 @@ class TestReplay:
         assert "- 解析异常：0。" in report
         assert "- 对照结论：一致。" in report
 
+    def test_invalid_utf8_reports_physical_line_and_continues(self, case, capsys):
+        dump, agg, out = case
+        first_row, *later_rows = dump.read_bytes().splitlines(keepends=True)
+        marker = "synthetic_invalid_utf8"
+        bad_line = (b'{"id":"' + marker.encode("ascii")
+                    + b'\xff","message_status":"NORMAL","blocks":null}')
+        dump.write_bytes(b"\n \t\n" + first_row + bad_line + b"\n" + b"".join(later_rows))
+
+        expected_errors = ["第 4 行：UTF-8 解码错误"]
+        result = replay.run_replay(str(dump), str(agg))
+        assert result["rows"] == 3
+        assert result["parse_errors"] == 1
+        assert result["error_samples"] == expected_errors
+        assert result["raw"] == {key: SQL_AGG[key] for key in ("name_status", "per_name")}
+        assert result["comparator"] == {"per_name": {"search_knowledge": 2}}
+        assert result["message_status"] == SQL_AGG["message_status"]
+        assert result["mismatches"] == []
+
+        assert replay.main(["--dump", str(dump), "--sql-agg", str(agg),
+                            "--out", str(out)]) == 1
+        stdout, stderr = capsys.readouterr()
+        assert stdout.strip() == "[replay] rows=3 parse_errors=1 mismatches=0 -> FAIL"
+        assert stderr == ""
+        report = out.read_text(encoding="utf-8")
+        assert "- 回放行数：3" in report
+        assert f"- 解析异常：1（样例：{expected_errors}）" in report
+        assert "- 对照结论：一致。" in report
+        for output in (report, stdout, stderr):
+            assert bad_line not in output.encode("utf-8")
+            assert marker not in output
+            assert "Traceback" not in output
+
     def test_malformed_jsonl_reports_physical_lines_and_continues(self, case, capsys):
         dump, agg, out = case
         invalid_json = '{"synthetic_invalid":'
