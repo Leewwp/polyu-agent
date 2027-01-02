@@ -86,8 +86,12 @@ class TestReplay:
         assert result["raw"]["per_name"]["flush_memory"] == 1
         assert result["comparator"]["per_name"].get("flush_memory") is None
 
-    def test_cli_passes_and_writes_report(self, case, capsys):
+    @pytest.mark.parametrize("line_ending", [b"\n", b"\r\n", b"\r"],
+                             ids=["LF", "CRLF", "CR"])
+    def test_cli_passes_and_writes_report(self, case, capsys, line_ending):
         dump, agg, out = case
+        records = dump.read_bytes().splitlines()
+        dump.write_bytes(line_ending.join(records) + line_ending)
         assert replay.main(["--dump", str(dump), "--sql-agg", str(agg),
                             "--out", str(out)]) == 0
         stdout, stderr = capsys.readouterr()
@@ -97,13 +101,17 @@ class TestReplay:
         assert "- 解析异常：0。" in report
         assert "- 对照结论：一致。" in report
 
-    def test_invalid_utf8_reports_physical_line_and_continues(self, case, capsys):
+    @pytest.mark.parametrize("line_ending", [b"\n", b"\r\n", b"\r"],
+                             ids=["LF", "CRLF", "CR"])
+    def test_invalid_utf8_reports_physical_line_and_continues(
+            self, case, capsys, line_ending):
         dump, agg, out = case
-        first_row, *later_rows = dump.read_bytes().splitlines(keepends=True)
+        first_row, *later_rows = dump.read_bytes().splitlines()
         marker = "synthetic_invalid_utf8"
         bad_line = (b'{"id":"' + marker.encode("ascii")
                     + b'\xff","message_status":"NORMAL","blocks":null}')
-        dump.write_bytes(b"\n \t\n" + first_row + bad_line + b"\n" + b"".join(later_rows))
+        records = [b"", b" \t", first_row, bad_line, *later_rows]
+        dump.write_bytes(line_ending.join(records) + line_ending)
 
         expected_errors = ["第 4 行：UTF-8 解码错误"]
         result = replay.run_replay(str(dump), str(agg))

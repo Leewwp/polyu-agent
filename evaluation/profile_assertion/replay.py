@@ -28,7 +28,7 @@
               GROUP BY 1) s))"
 
 验证口径（票面）：解析零异常 + 按 name 计数与 SQL 聚合对照一致。
-dump 按物理行严格解码 UTF-8。编码无效、JSON 无法解析或顶层不是对象的行按从 1 开始的物理行号记录异常，诊断只包含行号和原因。
+dump 支持 LF、CRLF 和单独的 CR，按物理行严格解码 UTF-8。编码无效、JSON 无法解析或顶层不是对象的行按从 1 开始的物理行号记录异常，诊断只包含行号和原因。
 空行和仅含空白的行占用物理行号。空白行和上述畸形行均跳过回放计数，后续有效行照常聚合。
 对照用 raw 口径（不排除 flush_memory，与 SQL 同口径）；断言器口径
 （排除 flush_memory）单独披露，佐证排除规则实际生效。
@@ -75,7 +75,12 @@ def run_replay(dump_path: str, sql_agg_path: str, out_path: Optional[str] = None
     parsed_blocks_list = []
     msg_status_dist = collections.Counter()
     with open(dump_path, "rb") as fh:
-        for line_number, raw_line in enumerate(fh, start=1):
+        # 二进制文件迭代只在 LF 后分段，CRLF 不会被拆开。
+        # 再按字节切分物理行，使单独的 CR 也能分隔记录。
+        physical_lines = (
+            line for chunk in fh for line in chunk.splitlines(keepends=True)
+        )
+        for line_number, raw_line in enumerate(physical_lines, start=1):
             try:
                 line = raw_line.decode("utf-8", errors="strict")
             except UnicodeDecodeError:
