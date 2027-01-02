@@ -63,6 +63,7 @@ public final class AgentToolExecutionFacts {
     private final AtomicLong runEndedAt = new AtomicLong();
 
     private final Map<String, ToolFact> toolFacts = new ConcurrentHashMap<>();
+    private final AgentToolSourceStash sources = new AgentToolSourceStash();
     private final AtomicInteger callIndexSeq = new AtomicInteger();
     private final List<ToolBatchFact> batches = new CopyOnWriteArrayList<>();
     private final AtomicReference<ToolBatchFact> openBatch = new AtomicReference<>();
@@ -109,6 +110,10 @@ public final class AgentToolExecutionFacts {
 
     public ToolFact toolFact(String toolCallId) {
         return factOf(toolCallId);
+    }
+
+    public AgentToolSourceStash sources() {
+        return sources;
     }
 
     /**
@@ -162,7 +167,10 @@ public final class AgentToolExecutionFacts {
      */
     public long markStarted(String toolCallId) {
         ToolFact fact = factOf(toolCallId);
-        fact.startedAt.compareAndSet(0L, clock.millis());
+        // SDK 可能只发一条起始帧，却多次订阅工具体。此时不能再按 ID 拼接结果与来源。
+        if (!fact.startedAt.compareAndSet(0L, clock.millis())) {
+            fact.markAmbiguous();
+        }
         ToolBatchFact batch = openBatch.get();
         if (batch != null) {
             fact.batchId.compareAndSet(null, batch.batchId);
@@ -184,7 +192,11 @@ public final class AgentToolExecutionFacts {
      */
     public void markReturned(String toolCallId, ToolResultBlock result) {
         if (result != null) {
-            factOf(toolCallId).result.compareAndSet(null, result);
+            ToolFact fact = factOf(toolCallId);
+            fact.observeName(result.getName());
+            if (!fact.result.compareAndSet(null, result) && fact.result.get() != result) {
+                fact.markAmbiguous();
+            }
         }
     }
 
@@ -268,8 +280,12 @@ public final class AgentToolExecutionFacts {
         return batches.size();
     }
 
+    public static String callKey(String toolCallId) {
+        return toolCallId == null || toolCallId.isBlank() ? "" : toolCallId;
+    }
+
     private ToolFact factOf(String toolCallId) {
-        String key = toolCallId == null || toolCallId.isBlank() ? "unknown" : toolCallId;
+        String key = callKey(toolCallId);
         return toolFacts.computeIfAbsent(key, id -> new ToolFact(id, callIndexSeq.getAndIncrement()));
     }
 
@@ -283,6 +299,9 @@ public final class AgentToolExecutionFacts {
     public static final class ToolFact {
 
         private final String toolCallId;
+        private String toolName;
+        private boolean ambiguous;
+
         private final int callIndex;
         private final AtomicReference<String> batchId = new AtomicReference<>();
         private final AtomicLong startedAt = new AtomicLong();
@@ -295,6 +314,26 @@ public final class AgentToolExecutionFacts {
         private ToolFact(String toolCallId, int callIndex) {
             this.toolCallId = toolCallId;
             this.callIndex = callIndex;
+        }
+
+        // 模型可能在参数分片中改名。声明、执行、结果共享 ID 不代表它们来自同一个工具。
+        public synchronized void observeName(String name) {
+            if (name == null || name.isBlank()) {
+                return;
+            }
+            if (toolName == null) {
+                toolName = name;
+            } else if (!toolName.equals(name)) {
+                ambiguous = true;
+            }
+        }
+
+        public synchronized void markAmbiguous() {
+            ambiguous = true;
+        }
+
+        public synchronized boolean ambiguous() {
+            return ambiguous;
         }
 
         public int callIndex() {

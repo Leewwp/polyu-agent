@@ -123,8 +123,9 @@ public class KnowledgeSearchTool implements AgentTool {
                 return buildResult(toolCallId, SEARCH_ERROR_MESSAGE, true);
             }
             // docId 不进模型上下文：来源走旁路暂存，返回值只有答案文本
-            if (!outcome.sources().isEmpty()) {
-                AgentToolSourceStash.put(toolCallId, outcome.sources().stream()
+            AgentToolExecutionFacts facts = AgentToolExecutionFacts.from(param.getRuntimeContext());
+            if (facts != null && !outcome.sources().isEmpty() && !facts.toolFact(toolCallId).ambiguous()) {
+                facts.sources().put(toolCallId, outcome.sources().stream()
                         .map(source -> new AgentBlockSource(source.docId(), source.docName(),
                                 source.excerpt(), source.sourceType(), source.url()))
                         .toList());

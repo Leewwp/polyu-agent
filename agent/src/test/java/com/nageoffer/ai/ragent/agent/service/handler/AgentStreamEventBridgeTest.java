@@ -32,9 +32,14 @@ import com.nageoffer.ai.ragent.agent.tool.AgentToolCatalog.ResolvedCatalog;
 import com.nageoffer.ai.ragent.agent.tool.AgentMcpClients.RemoteTool;
 import com.nageoffer.ai.ragent.agent.tool.AgentToolExecutionFacts;
 import com.nageoffer.ai.ragent.agent.tool.AgentToolExecutionFacts.ToolBatchFact;
-import com.nageoffer.ai.ragent.agent.tool.AgentToolSourceStash;
 import com.nageoffer.ai.ragent.framework.web.SseEmitterSender;
 import com.nageoffer.ai.ragent.framework.web.StreamTaskManager;
+import com.nageoffer.ai.ragent.agent.tool.KnowledgeSearchTool;
+import com.nageoffer.ai.ragent.rag.service.KnowledgeSearchFacade;
+import com.nageoffer.ai.ragent.rag.service.KnowledgeSearchFacade.KnowledgeSearchOutcome;
+import com.nageoffer.ai.ragent.rag.service.KnowledgeSearchFacade.KnowledgeSearchSource;
+import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.mcp.McpClientWrapper;
 import io.agentscope.core.event.AgentResultEvent;
 import io.agentscope.core.event.AllToolsDeniedEvent;
@@ -61,6 +66,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -110,11 +116,6 @@ class AgentStreamEventBridgeTest {
         clock = new MovableClock();
         facts = new AgentToolExecutionFacts(TASK_ID, clock);
         bridge = newBridge();
-    }
-
-    @org.junit.jupiter.api.AfterEach
-    void cleanStash() {
-        AgentToolSourceStash.reset();
     }
 
     @Test
@@ -664,7 +665,7 @@ class AgentStreamEventBridgeTest {
     void shouldAttachStashedSourcesToToolBlockAndSsePayload() {
         List<AgentBlockSource> sources = List.of(
                 AgentBlockSource.builder().docId("doc-42").docName("图书馆服务指南").excerpt("游泳池开放时间为早七至晚十…").build());
-        AgentToolSourceStash.put("call-src-1", sources);
+        facts.sources().put("call-src-1", sources);
         bridge.onEvent(new ToolCallStartEvent(REASON_ID, "call-src-1", "search_knowledge"));
         ToolBatchFact batch = beginBatch("call-src-1");
         bridge.onEvent(new ToolResultStartEvent(ACT_ID, "call-src-1", "search_knowledge"));
@@ -677,7 +678,7 @@ class AgentStreamEventBridgeTest {
         AgentBlock block = capturedBlocks().get(0);
         assertThat(block.getSources()).isEqualTo(sources);
         // take 即移除：stash 不残留
-        assertThat(AgentToolSourceStash.take("call-src-1")).isNull();
+        assertThat(facts.sources().take("call-src-1")).isNull();
         AgentToolProgress last = capturedToolEvents().get(capturedToolEvents().size() - 1);
         assertThat(last.sources()).isEqualTo(sources);
     }
@@ -880,6 +881,136 @@ class AgentStreamEventBridgeTest {
                         tuple("note", "note", "模型多给的"));
     }
 
+    @ParameterizedTest
+    @CsvSource({
+            "true, true, true",
+            "false, true, true",
+            "true, true, false",
+            "false, true, false",
+            "true, false, true",
+            "false, false, true"
+    })
+    void shouldPreserveEachMixedToolResultAcrossInterleavedCompletions(
+            boolean kbFirst, boolean kbOk, boolean paperOk) {
+        String kb = "search_knowledge";
+        String paper = "search_exam_papers";
+        String kbId = "fixture-kb";
+        String paperId = "fixture-paper";
+        String kbText = kbOk ? "Lattice Workshop: 14 March 2027, 15:40 HKT" : "Knowledge unavailable";
+        String paperText = paperOk ? "https://exam.lib.polyu.edu.hk/simple-search?query=XKS7001" : "Paper deadline";
+        List<AgentBlockSource> kbSources = List.of(AgentBlockSource.builder()
+                .docId("6301")
+                .url("https://k-campus.invalid/lattice")
+                .excerpt("Lattice Workshop: 14 March 2027, 15:40 HKT")
+                .build());
+        bridge.onEvent(new ToolCallStartEvent(REASON_ID, kbId, kb));
+        bridge.onEvent(new ToolCallStartEvent(REASON_ID, paperId, paper));
+        ToolBatchFact batch = beginBatch(kbId, paperId);
+        bridge.onEvent(new ToolResultStartEvent(ACT_ID, kbId, kb));
+        bridge.onEvent(new ToolResultStartEvent(ACT_ID, paperId, paper));
+        facts.markStarted(kbId);
+        clock.advance(2);
+        facts.markStarted(paperId);
+        if (kbOk) {
+            facts.sources().put(kbId, kbSources);
+        }
+        if (kbFirst) {
+            finishMixedTool(kbId, kb, kbText, kbOk);
+            finishMixedTool(paperId, paper, paperText, paperOk);
+        } else {
+            finishMixedTool(paperId, paper, paperText, paperOk);
+            finishMixedTool(kbId, kb, kbText, kbOk);
+        }
+        facts.endBatch(batch);
+        bridge.onComplete();
+
+        List<AgentBlock> persisted = capturedBlocks();
+        assertThat(persisted).extracting(AgentBlock::getToolCallId, AgentBlock::getStatus,
+                        AgentBlock::getResult, AgentBlock::getSources)
+                .containsExactly(tuple(kbId, kbOk ? "done" : "failed", kbText, kbOk ? kbSources : null),
+                        tuple(paperId, paperOk ? "done" : "failed", paperText, null));
+        assertThat(persisted.get(1).getStartedAt()).isLessThan(persisted.get(0).getEndedAt());
+        assertThat(persisted).extracting(AgentBlock::getBatchId).containsOnly(BATCH_ID);
+        List<AgentToolProgress> terminals = capturedToolEvents().stream()
+                .filter(item -> item.ok() != null).toList();
+        assertThat(terminals).extracting(AgentToolProgress::toolCallId)
+                .containsExactly(kbFirst ? kbId : paperId, kbFirst ? paperId : kbId);
+        assertThat(terminals).containsExactlyInAnyOrder(
+                AgentToolProgress.of(persisted.get(0)), AgentToolProgress.of(persisted.get(1)));
+        assertThat(facts.sources().take(kbId)).isNull();
+    }
+
+    private void finishMixedTool(String id, String name, String text, boolean ok) {
+        clock.advance(5);
+        facts.markEnded(id);
+        bridge.onEvent(new ToolResultTextDeltaEvent(ACT_ID, id, name, text));
+        bridge.onEvent(new ToolResultEndEvent(ACT_ID, id, name,
+                ok ? ToolResultState.SUCCESS : ToolResultState.ERROR));
+    }
+
+    @Test
+    void shouldKeepSourceFromToolReturnedBeforeCancellation() {
+        String kb = "search_knowledge";
+        String kbId = "completed-kb";
+        String paper = "search_exam_papers";
+        String paperId = "waiting-paper";
+        List<AgentBlockSource> sources = List.of(AgentBlockSource.builder()
+                .docId("6301")
+                .url("https://k-campus.invalid/lattice")
+                .excerpt("Lattice Workshop: 14 March 2027, 15:40 HKT")
+                .build());
+        bridge.onEvent(new ToolCallStartEvent(REASON_ID, kbId, kb));
+        bridge.onEvent(new ToolCallStartEvent(REASON_ID, paperId, paper));
+        beginBatch(kbId, paperId);
+        bridge.onEvent(new ToolResultStartEvent(ACT_ID, kbId, kb));
+        bridge.onEvent(new ToolResultStartEvent(ACT_ID, paperId, paper));
+        facts.markStarted(kbId);
+        clock.advance(5);
+        facts.sources().put(kbId, sources);
+        facts.markEnded(kbId);
+        facts.markReturned(kbId, ToolResultBlock.builder().id(kbId).name(kb)
+                .output(TextBlock.builder().text("Workshop starts at 15:40 HKT").build())
+                .state(ToolResultState.SUCCESS).build());
+        facts.markStarted(paperId);
+        when(conversationService.addAssistantMessage(any(), any(), any(), any(), any(), any(), any(), any()))
+                .thenReturn("saved-interrupted");
+
+        bridge.finishCancelledStream();
+
+        assertThat(capturedBlocks())
+                .extracting(AgentBlock::getToolCallId, AgentBlock::getStatus, AgentBlock::getSources)
+                .containsExactly(tuple(kbId, "done", sources), tuple(paperId, "interrupted", null));
+        List<AgentToolProgress> completions = capturedToolEvents().stream()
+                .filter(progress -> Boolean.TRUE.equals(progress.ok())).toList();
+        assertThat(completions).singleElement().isEqualTo(AgentToolProgress.of(capturedBlocks().get(0)));
+        InOrder order = inOrder(sender);
+        order.verify(sender).sendEvent(eq("block"), eq(completions.get(0)));
+        order.verify(sender).sendEvent(eq("cancel"), any());
+        assertThat(facts.sources().take(kbId)).isNull();
+    }
+
+    @Test
+    void shouldDiscardUnsettledAndRejectedSourcesOnCancellation() {
+        String kb = "search_knowledge";
+        List<AgentBlockSource> unintended = List.of(AgentBlockSource.builder().docId("stale").build());
+        bridge.onEvent(new ToolCallStartEvent(REASON_ID, "failed", kb));
+        bridge.onEvent(new ToolCallStartEvent(REASON_ID, "unfinished", kb));
+        beginBatch("failed", "unfinished");
+        bridge.onEvent(new ToolResultStartEvent(ACT_ID, "failed", kb));
+        bridge.onEvent(new ToolResultStartEvent(ACT_ID, "unfinished", kb));
+        facts.sources().put("failed", unintended);
+        facts.sources().put("unfinished", unintended);
+        facts.markReturned("failed", ToolResultBlock.error("Synthetic knowledge error"));
+
+        bridge.finishCancelledStream();
+
+        assertThat(capturedBlocks()).extracting(AgentBlock::getStatus, AgentBlock::getSources)
+                .containsExactly(tuple("failed", null), tuple("interrupted", null));
+        assertThat(capturedToolEvents()).noneMatch(item -> item.sources() != null);
+        assertThat(facts.sources().take("failed")).isNull();
+        assertThat(facts.sources().take("unfinished")).isNull();
+    }
+
     private ResolvedCatalog leaveCatalog() {
         Map<String, Object> properties = new LinkedHashMap<>();
         properties.put("leaveType", Map.of("type", "string", "title", "假期类型"));
@@ -989,5 +1120,193 @@ class AgentStreamEventBridgeTest {
         private void advance(long millis) {
             instant = instant.plusMillis(millis);
         }
+    }
+
+    @Test
+    void duplicateCallIdCannotAttachKnowledgeToPaperWhenStopped() {
+        String id = "shared";
+        String paper = "search_exam_papers";
+        String kb = "search_knowledge";
+        bridge.onEvent(new ToolCallStartEvent(REASON_ID, id, paper));
+        bridge.onEvent(new ToolCallStartEvent(REASON_ID, id, kb));
+        beginBatch(id, id);
+        bridge.onEvent(new ToolResultStartEvent(ACT_ID, id, paper));
+        bridge.onEvent(new ToolResultStartEvent(ACT_ID, id, kb));
+        facts.sources().put(id, List.of(AgentBlockSource.builder().docId("kb-only").build()));
+        facts.markReturned(id, ToolResultBlock.builder().id(id).name(kb)
+                .output(TextBlock.builder().text("kb-only").build())
+                .state(ToolResultState.SUCCESS).build());
+
+        bridge.finishCancelledStream();
+
+        assertThat(capturedBlocks()).hasSize(2).allSatisfy(block -> {
+            assertThat(block.getSources()).isNull();
+            assertThat(block.getResult()).isNull();
+        });
+        assertThat(capturedToolEvents()).noneMatch(item -> item.sources() != null);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true", "false"})
+    void repeatedCallIdAcrossBatchesCannotReplayEarlierSuccessOnStop(boolean entered) {
+        String id = "reused";
+        String kb = "search_knowledge";
+        bridge.onEvent(new ToolCallStartEvent(REASON_ID, id, kb));
+        ToolBatchFact batch = beginBatch(id);
+        bridge.onEvent(new ToolResultStartEvent(ACT_ID, id, kb));
+        facts.markStarted(id);
+        List<AgentBlockSource> sources = List.of(AgentBlockSource.builder().docId("original").build());
+        facts.sources().put(id, sources);
+        facts.markReturned(id, ToolResultBlock.builder().id(id).name(kb)
+                .output(TextBlock.builder().text("first").build())
+                .state(ToolResultState.SUCCESS).build());
+        finishMixedTool(id, kb, "first", true);
+        facts.endBatch(batch);
+        bridge.onEvent(new ToolCallStartEvent(REASON_ID, id, kb));
+        if (entered) {
+            beginBatch(id);
+            bridge.onEvent(new ToolResultStartEvent(ACT_ID, id, kb));
+        }
+
+        bridge.finishCancelledStream();
+
+        assertThat(capturedBlocks()).extracting(AgentBlock::getStatus, AgentBlock::getResult, AgentBlock::getSources)
+                .containsExactly(tuple("done", "first", sources), tuple("interrupted", null, null));
+        assertThat(capturedToolEvents().stream().filter(item -> Boolean.TRUE.equals(item.ok())))
+                .singleElement().isEqualTo(AgentToolProgress.of(capturedBlocks().get(0)));
+    }
+
+    @Test
+    void normalEndCannotBindKnowledgeSourceToPaperSharingItsId() {
+        String id = "shared";
+        String paper = "search_exam_papers";
+        String kb = "search_knowledge";
+        bridge.onEvent(new ToolCallStartEvent(REASON_ID, id, kb));
+        bridge.onEvent(new ToolCallStartEvent(REASON_ID, id, paper));
+        beginBatch(id, id);
+        bridge.onEvent(new ToolResultStartEvent(ACT_ID, id, kb));
+        bridge.onEvent(new ToolResultStartEvent(ACT_ID, id, paper));
+        facts.sources().put(id, List.of(AgentBlockSource.builder().docId("kb-only").build()));
+        finishMixedTool(id, paper, "paper", true);
+        finishMixedTool(id, kb, "kb", true);
+        bridge.onComplete();
+
+        assertThat(capturedBlocks()).isNotEmpty().noneMatch(item -> item.getSources() != null);
+        assertThat(capturedToolEvents()).noneMatch(item -> item.sources() != null);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"search_knowledge, search_exam_papers", "search_knowledge, search_knowledge"})
+    void ambiguousNormalEndCannotPublishSuccessFromAnotherCall(String first, String second) {
+        String id = "shared";
+        bridge.onEvent(new ToolCallStartEvent(REASON_ID, id, first));
+        bridge.onEvent(new ToolCallStartEvent(REASON_ID, id, second));
+        beginBatch(id, id);
+        bridge.onEvent(new ToolResultStartEvent(ACT_ID, id, first));
+        bridge.onEvent(new ToolResultStartEvent(ACT_ID, id, second));
+        facts.sources().put(id, List.of(AgentBlockSource.builder().docId("first-doc").build()));
+        finishMixedTool(id, first, "first-result", true);
+        finishMixedTool(id, second, "second-result", false);
+        bridge.onComplete();
+
+        assertThat(capturedBlocks()).hasSize(2).allSatisfy(block -> {
+            assertThat(block.getStatus()).isEqualTo("interrupted");
+            assertThat(block.getResult()).isNull();
+            assertThat(block.getSources()).isNull();
+        });
+        assertThat(capturedToolEvents()).noneMatch(item -> Boolean.TRUE.equals(item.ok())
+                || item.result() != null || item.sources() != null);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"start", "delta", "end", "body"})
+    void conflictingToolNameCannotClaimTheResultOnResume(String conflict) {
+        String id = "resumed";
+        String paper = "search_exam_papers";
+        String kb = "search_knowledge";
+        beginBatch(id);
+        bridge.onEvent(new ToolResultStartEvent(ACT_ID, id, paper));
+        facts.markStarted(id);
+        clock.advance(5);
+        facts.markEnded(id);
+        facts.sources().put(id, List.of(AgentBlockSource.builder().docId("unclaimed").build()));
+        facts.markReturned(id, ToolResultBlock.builder().id(id).name("body".equals(conflict) ? kb : paper)
+                .output(TextBlock.builder().text("unclaimed").build()).state(ToolResultState.SUCCESS).build());
+        switch (conflict) {
+            case "start" -> bridge.onEvent(new ToolResultStartEvent(ACT_ID, id, kb));
+            case "delta" -> bridge.onEvent(new ToolResultTextDeltaEvent(ACT_ID, id, kb, "unclaimed"));
+            case "end" -> bridge.onEvent(new ToolResultEndEvent(ACT_ID, id, kb, ToolResultState.SUCCESS));
+        }
+
+        bridge.finishCancelledStream();
+
+        assertThat(capturedBlocks()).extracting(AgentBlock::getName, AgentBlock::getStatus, AgentBlock::getResult,
+                        AgentBlock::getSources, AgentBlock::getDurationMs)
+                .containsExactly(tuple(paper, "interrupted", null, null, null));
+        assertThat(capturedToolEvents()).noneMatch(frame -> Boolean.TRUE.equals(frame.ok())
+                || frame.result() != null || frame.sources() != null || frame.durationMs() != null);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"a,b", "a,a", ",unknown", ",__anonymous__"})
+    void cancellationNeverPairsOneToolBodyWithAnotherSource(String firstId, String secondId) {
+        var context = RuntimeContext.empty();
+        context.put(AgentToolExecutionFacts.RUNTIME_CONTEXT_KEY, facts);
+        var facade = mock(KnowledgeSearchFacade.class);
+        when(facade.searchWithSources(any(), any())).thenAnswer(invocation -> {
+            String q = invocation.getArgument(0);
+            return new KnowledgeSearchOutcome(q, List.of(new KnowledgeSearchSource(q, q, q, "file", null)));
+        });
+        var tool = new KnowledgeSearchTool("fixture", facade);
+        boolean repeated = secondId.equals(firstId);
+        for (String query : List.of("alpha", "beta")) {
+            boolean first = query.equals("alpha");
+            String id = first ? firstId : secondId;
+            if (first || !repeated) {
+                bridge.onEvent(new ToolCallStartEvent(REASON_ID, id, tool.getName()));
+                bridge.onEvent(new ToolResultStartEvent(ACT_ID, id, tool.getName()));
+            }
+            ToolResultBlock result = tool.callAsync(ToolCallParam.builder().runtimeContext(context)
+                    .input(Map.of("query", query))
+                    .toolUseBlock(ToolUseBlock.builder().id(id).name(tool.getName()).build()).build())
+                    .block(Duration.ofSeconds(3));
+            assertThat(result.getState()).isEqualTo(ToolResultState.SUCCESS);
+        }
+        bridge.finishCancelledStream();
+
+        List<AgentToolProgress> frames = capturedToolEvents().stream().filter(p -> p.ok() != null).toList();
+        assertThat(frames).containsExactlyElementsOf(capturedBlocks().stream().map(AgentToolProgress::of).toList());
+        if (repeated) {
+            assertThat(frames).extracting(AgentToolProgress::status, AgentToolProgress::result,
+                            AgentToolProgress::sources, AgentToolProgress::durationMs)
+                    .containsExactly(tuple("interrupted", null, null, null));
+        } else {
+            assertThat(frames).extracting(AgentToolProgress::toolCallId, AgentToolProgress::status,
+                            AgentToolProgress::result)
+                    .containsExactly(tuple(firstId, "done", "alpha"), tuple(secondId, "done", "beta"));
+            if (firstId == null) {
+                assertThat(frames.get(0).sources()).isNull();
+            } else {
+                assertThat(frames.get(0).sources()).extracting(AgentBlockSource::getDocId).containsExactly("alpha");
+            }
+            assertThat(frames.get(1).sources()).extracting(AgentBlockSource::getDocId).containsExactly("beta");
+            assertThat(capturedBlocks().get(1).getSources()).extracting(AgentBlockSource::getDocId)
+                    .containsExactly("beta");
+        }
+    }
+
+    @Test
+    void repeatedStartAfterCompletionWithoutDeclarationCannotAppearAsDone() {
+        String id = "shared";
+        String name = "search_exam_papers";
+        bridge.onEvent(new ToolResultStartEvent(ACT_ID, id, name));
+        finishMixedTool(id, name, "first", true);
+        bridge.onEvent(new ToolResultStartEvent(ACT_ID, id, name));
+        bridge.finishCancelledStream();
+
+        assertThat(capturedBlocks()).extracting(AgentBlock::getStatus, AgentBlock::getResult)
+                .containsExactly(tuple("done", "first"), tuple("interrupted", null));
+        assertThat(capturedToolEvents()).filteredOn(p -> p.ok() != null)
+                .extracting(AgentToolProgress::status).containsExactly("done", "interrupted");
     }
 }

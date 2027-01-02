@@ -88,6 +88,9 @@ public final class AgentToolBodyTracer {
             // 入参摘要取数点（#486）：四把工具共用本层，单点覆盖全部调用；flag 关态零计算
             AgentToolInputAuditCapture.capture(facts, toolCallId,
                     param == null ? null : param.getInput());
+            if (tool != null) {
+                facts.toolFact(toolCallId).observeName(tool.getName());
+            }
             long startedAt = facts.markStarted(toolCallId);
             Span span = openSpan(ctxView, tool, facts, toolCallId, startedAt, runtimeContext, param);
             AtomicBoolean ended = new AtomicBoolean();

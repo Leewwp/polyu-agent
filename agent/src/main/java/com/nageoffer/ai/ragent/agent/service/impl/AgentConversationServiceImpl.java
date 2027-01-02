@@ -47,7 +47,6 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
@@ -184,16 +183,15 @@ public class AgentConversationServiceImpl implements AgentConversationService {
         // 卡片有了终态，消息改回 NORMAL 以解除新提问的阻塞
         AgentMessageDO message = pending.message();
         if (CONFIRM_STATUS_DENIED.equals(blockStatus) && CollUtil.isNotEmpty(pending.block().getCalls())) {
-            Set<String> deniedCallIds = pending.block().getCalls().stream()
-                    .map(AgentConfirmCall::getToolCallId)
-                    .filter(StrUtil::isNotBlank)
-                    .collect(Collectors.toSet());
+            List<AgentConfirmCall> calls = pending.block().getCalls();
             // 只结算卡片点名的待确认调用，同批其余工具可能只是随批暂停
             // 同意不是执行成功，失效也不是拒绝；两者均不改写工具状态
             message.getBlocks().stream()
                     .filter(block -> AgentBlock.KIND_TOOL.equals(block.getKind()))
                     .filter(block -> AgentToolStatus.AWAITING.value().equals(block.getStatus()))
-                    .filter(block -> deniedCallIds.contains(block.getToolCallId()))
+                    .filter(block -> !StrUtil.hasBlank(block.getToolCallId(), block.getName()))
+                    .filter(block -> calls.stream().anyMatch(call -> block.getToolCallId().equals(call.getToolCallId())
+                            && block.getName().equals(call.getName())))
                     .forEach(block -> block.setStatus(AgentToolStatus.DENIED.value()));
         }
         message.setMessageStatus(AgentMessageStatus.NORMAL.name());

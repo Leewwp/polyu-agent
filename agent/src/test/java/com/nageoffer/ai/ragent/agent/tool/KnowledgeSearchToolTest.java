@@ -27,9 +27,9 @@ import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.Toolkit;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
+import java.time.Clock;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
@@ -42,9 +42,12 @@ import static org.mockito.Mockito.when;
 
 class KnowledgeSearchToolTest {
 
-    @AfterEach
-    void cleanStash() {
-        AgentToolSourceStash.reset();
+    private final AgentToolExecutionFacts facts = new AgentToolExecutionFacts("source-test", Clock.systemUTC());
+
+    private RuntimeContext contextWithFacts() {
+        RuntimeContext context = RuntimeContext.empty();
+        context.put(AgentToolExecutionFacts.RUNTIME_CONTEXT_KEY, facts);
+        return context;
     }
 
     @Test
@@ -90,6 +93,7 @@ class KnowledgeSearchToolTest {
                 "检索企业知识库", knowledgeSearchFacade);
         ToolCallParam param = ToolCallParam.builder()
                 .input(Map.of("query", "游泳池什么时间开放"))
+                .runtimeContext(contextWithFacts())
                 .toolUseBlock(io.agentscope.core.message.ToolUseBlock.builder()
                         .id("call-42").name(KnowledgeSearchTool.TOOL_NAME).build())
                 .build();
@@ -100,7 +104,7 @@ class KnowledgeSearchToolTest {
         String answer = ((TextBlock) result.getOutput().get(0)).getText();
         assertThat(answer).isEqualTo("开放时间是早七至晚十");
         assertThat(answer).doesNotContain("doc-42");
-        List<AgentBlockSource> stashed = AgentToolSourceStash.take("call-42");
+        List<AgentBlockSource> stashed = facts.sources().take("call-42");
         assertThat(stashed).hasSize(1);
         assertThat(stashed.get(0).getDocId()).isEqualTo("doc-42");
         assertThat(stashed.get(0).getDocName()).isEqualTo("图书馆服务指南");
@@ -119,12 +123,13 @@ class KnowledgeSearchToolTest {
 
         tool.callAsync(ToolCallParam.builder()
                         .input(Map.of("query", "你好"))
+                        .runtimeContext(contextWithFacts())
                         .toolUseBlock(io.agentscope.core.message.ToolUseBlock.builder()
                                 .id("call-1").name(KnowledgeSearchTool.TOOL_NAME).build())
                         .build())
                 .block();
 
-        assertThat(AgentToolSourceStash.take("call-1")).isNull();
+        assertThat(facts.sources().take("call-1")).isNull();
     }
 
     /**
@@ -294,4 +299,49 @@ class KnowledgeSearchToolTest {
                 .isEqualTo("知识库检索异常，请稍后重试");
     }
 
+
+    @Test
+    void lateKnowledgeCallbackCannotOverwriteNewRunWithSameId() throws Exception {
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var facade = mock(KnowledgeSearchFacade.class);
+        when(facade.searchWithSources("old", null)).thenAnswer(invocation -> {
+            entered.countDown();
+            assertThat(release.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            return outcome("old");
+        });
+        when(facade.searchWithSources("new", null)).thenReturn(outcome("new"));
+        var tool = new KnowledgeSearchTool("fixture", facade);
+        var newer = new AgentToolExecutionFacts("new-run", Clock.systemUTC());
+        var oldResult = tool.callAsync(knowledgeParam("old", facts)).toFuture();
+        try {
+            assertThat(entered.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            facts.markInterrupted();
+            var result = tool.callAsync(knowledgeParam("new", newer)).block(java.time.Duration.ofSeconds(5));
+            assertThat(result.getState()).isEqualTo(ToolResultState.SUCCESS);
+        } finally {
+            release.countDown();
+        }
+
+        var late = oldResult.get(5, java.util.concurrent.TimeUnit.SECONDS);
+        assertThat(late.getState()).isEqualTo(ToolResultState.SUCCESS);
+        assertThat(facts.toolFact("same").result()).isSameAs(late);
+        assertThat(facts.sources().take("same")).extracting(AgentBlockSource::getDocId).containsExactly("old");
+        assertThat(newer.sources().take("same")).extracting(AgentBlockSource::getDocId).containsExactly("new");
+    }
+
+    private static KnowledgeSearchFacade.KnowledgeSearchOutcome outcome(String id) {
+        var source = new KnowledgeSearchFacade.KnowledgeSearchSource(
+                id, id, id, "url", "https://campus.invalid/" + id);
+        return new KnowledgeSearchFacade.KnowledgeSearchOutcome(id, List.of(source));
+    }
+
+    private static ToolCallParam knowledgeParam(String query, AgentToolExecutionFacts run) {
+        RuntimeContext context = RuntimeContext.empty();
+        context.put(AgentToolExecutionFacts.RUNTIME_CONTEXT_KEY, run);
+        return ToolCallParam.builder().runtimeContext(context).input(Map.of("query", query))
+                .toolUseBlock(io.agentscope.core.message.ToolUseBlock.builder()
+                        .id("same").name(KnowledgeSearchTool.TOOL_NAME).build())
+                .build();
+    }
 }
