@@ -43,9 +43,10 @@ CI 使用 GitHub Actions 的 production 环境密钥，仅允许 main 分支部�
 
 1. 配置 GitHub 的 `production` 环境和上表所列密钥。核对目标 main 提交的四个镜像均构建成功。
 2. 核对 [server-init.sh](server-init.sh) 中的账号与目录。脚本要求 Linux 宿主上的管理员权限，递归调整 `/opt/polyu` 的属主，默认账号为 `ubuntu`。仅在目录和账号都符合预期的全新宿主执行。
-3. 从 [.env.example](.env.example) 生成仅部署账号可读的 `/opt/polyu/polyu-prod.env`。空用户库首启前设置 `RAGENT_BOOTSTRAP_ADMIN_PASSWORD`。生产日志只记录引导状态。引导仅在没有现有用户时执行，修改环境变量不会重置已有管理员的密码。
-4. 按下节的 [TLS 指南](#tls-启用)准备证书和挂载目录。网关镜像启动时即加载 TLS 配置。
-5. 新宿主需要独立的首次上线方案。当前工作流不提供空白环境的一键安装。`operation=legacy` 会先检查已登记的恢复基线，随后又要求尚未登记，无法完成首次部署。已有部署按[发布保护手册](../resources/release/README.md)核验现役版本、回退条件与上线授权。
+3. 将同一提交的 [polyu-prod.compose.yaml](polyu-prod.compose.yaml)、[schema_pg.sql](../resources/database/schema_pg.sql) 和 [init_data_pg.sql](../resources/database/init_data_pg.sql) 放到新宿主的 `/opt/polyu/`，保留文件名。初始化脚本只创建目录，不会复制这些文件。已有受保护环境按维护流程处理，避免覆盖现役文件。
+4. 从 [.env.example](.env.example) 生成仅部署账号可读的 `/opt/polyu/polyu-prod.env`。空用户库首启前设置 `RAGENT_BOOTSTRAP_ADMIN_PASSWORD`。生产日志只记录引导状态。引导仅在没有现有用户时执行，修改环境变量不会重置已有管理员的密码。
+5. 在 `/opt/polyu` 核对镜像和配置，运行 `docker compose --env-file polyu-prod.env -f polyu-prod.compose.yaml --profile tls config --quiet`。通过后按 [TLS 指南](#tls-启用)准备证书和挂载目录。网关镜像启动时即加载 TLS 配置。
+6. 新宿主需要独立的首次上线方案。当前工作流不提供空白环境的一键安装。`operation=legacy` 会先检查已登记的恢复基线，随后又要求尚未登记，无法完成首次部署。已有部署按[发布保护手册](../resources/release/README.md)核验现役版本、回退条件与上线授权。
 
 ## 日常部署
 
