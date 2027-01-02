@@ -1,4 +1,4 @@
-# PolyUGuide
+# PolyU Guide
 
 > PolyUGuide 是非官方校园信息助手。问答依据香港理工大学公开页面并提供原文链接。资讯流另行聚合学校、政府和媒体的公开消息，资讯摘要不进入问答证据库。游客试用、注册与资讯等功能按部署开放。
 > PolyUGuide is an unofficial bilingual campus assistant. Answers cite public university pages. The separate news feed includes university, government and media sources. Guest access, registration and news availability depend on the deployment.
