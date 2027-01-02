@@ -107,13 +107,46 @@ confirm_incident() {
       ((.path == ".github/workflows/deploy.yml" and .event == "workflow_dispatch") or
        (.path == ".github/workflows/production-monitor.yml" and .event == "schedule"))
     ' >/dev/null || return 1
-    job_id=$(jobs_for_attempt "$delivery_run" "$delivery_attempt" | jq -ers '
-      .[].jobs[] | select(.name == "production" and .conclusion == "failure" and
+    job_id=$(jobs_for_attempt "$delivery_run" "$delivery_attempt" | jq -ers --arg run "$delivery_run" --argjson attempt "$delivery_attempt" '
+      [.[].jobs[] | select(.name == "production")] | select(length == 1) | .[0] |
+      select((.id | type) == "number" and (.run_id | type) == "number" and
+        (.run_id | tostring) == $run and .run_attempt == $attempt and
+        .conclusion == "failure" and
         any(.steps[]; .name == "Emit guarded release incident" and .conclusion == "failure")) | .id
     ') || return 1
     [[ "$job_id" =~ ^[1-9][0-9]{0,18}$ ]] || return 1
-    gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$job_id/logs" > "$local_tmp/incident-$job_id.log" || return 1
-    grep -Eq "PolyUGuide incident receipt $id[[:space:]]*$" "$local_tmp/incident-$job_id.log" || return 1
+    GH_FORCE_TTY= GH_PAGER=cat gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$job_id/logs" \
+        --allow-escape-sequences </dev/null 2>/dev/null | python3 -B -c '
+from datetime import datetime
+import re
+import sys
+
+receipt = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{1,9}Z "
+    r"PolyUGuide incident receipt ([1-9][0-9]{0,18}-[1-9][0-9]{0,5})"
+)
+# Permit complete color sequences in ordinary log lines. Other controls could
+# hide a receipt-looking line inside a terminal command spanning several lines.
+printable = r"[^\x00-\x08\x0a-\x1f\x7f-\x9f]*"
+log_line = re.compile(printable + r"(?:\x1b\[[0-9:;]*m" + printable + r")*")
+found = False
+for raw in sys.stdin.buffer:
+    if not raw.endswith(b"\n"):
+        sys.exit(1)
+    try:
+        line = raw[:-1].removesuffix(b"\r").decode("utf-8")
+    except UnicodeDecodeError:
+        sys.exit(1)
+    if not log_line.fullmatch(line):
+        sys.exit(1)
+    match = receipt.fullmatch(line)
+    if match:
+        if found or match[1] != sys.argv[1]:
+            sys.exit(1)
+        datetime.fromisoformat(line[:19])
+        found = True
+sys.exit(not found)
+' "$id" >/dev/null 2>&1 || return 1
     connect "$program alert-ack $id $delivery"
 }
 

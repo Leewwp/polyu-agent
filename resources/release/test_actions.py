@@ -8,6 +8,9 @@ from pathlib import Path
 
 
 RELEASE = Path(__file__).resolve().parent
+LOG_PREFIX = b"2026-12-30T03:48:35.1234567Z "
+RECEIPT = LOG_PREFIX + b"PolyUGuide incident receipt 701-3\r\n"
+ANSI_LOG = LOG_PREFIX + b"\x1b[36;1mPRIVATE LOG PAYLOAD\x1b[0m\r\n" + RECEIPT
 
 TOOLS = r'''
 import json
@@ -40,7 +43,19 @@ elif tool == "ssh":
     elif args[-1].endswith("watchdog-check") and os.environ.get("OBSERVER_DENIES_WATCHDOG"):
         sys.exit(1)
     elif args[-1].endswith("alert-check"):
-        print("[]")
+        if os.environ.get("FIXTURE_INCIDENT") and not Path("acknowledged-incident").exists():
+            print(json.dumps([{"id": "701-3", "lease": {"run": os.environ["FIXTURE_DELIVERY"]}, "synthetic": True}]))
+        else:
+            print("[]")
+    elif " alert-ack " in args[-1]:
+        assert args[-1].split()[-2:] == ["701-3", os.environ["FIXTURE_DELIVERY"]]
+        with Path("acknowledged-incident").open("x") as ack:
+            ack.write(" ".join(args[-1].split()[-2:]))
+    elif " alert-confirmed " in args[-1]:
+        sys.exit(not Path("acknowledged-incident").exists())
+    elif " alert-claim " in args[-1]:
+        Path("duplicate-claim").touch()
+        print("false")
     elif " status " in args[-1]:
         print('{"phase":"verified"}')
 elif tool == "scp":
@@ -60,6 +75,27 @@ elif tool == "gh":
     elif args == ["api", "repos/fixture/repo/actions/runs/42"]:
         print(json.dumps({"path": ".github/workflows/deploy.yml", "head_branch": "main", "head_sha": os.environ["FIXTURE_BUILD"],
                           "conclusion": "success", "event": "push", "run_attempt": 7}))
+    elif args == ["api", "repos/fixture/repo/actions/runs/713"]:
+        source = json.loads(os.environ["FIXTURE_RECEIPT_SOURCE"])
+        print(json.dumps(source))
+    elif args == ["api", "--paginate", "repos/fixture/repo/actions/runs/713/attempts/2/jobs?per_page=100"]:
+        job = {"name": "production", "conclusion": "failure", "id": 714, "run_id": 713, "run_attempt": 2,
+               "steps": [{"name": "Emit guarded release incident", "conclusion": "failure"}]}
+        job.update(json.loads(os.environ["FIXTURE_RECEIPT_JOB"]))
+        print(json.dumps({"jobs": [job] * (2 if os.environ.get("FIXTURE_DUPLICATE_JOB") else 1)}))
+    elif args[:2] == ["api", "repos/fixture/repo/actions/jobs/714/logs"]:
+        Path("log-requests").touch(exist_ok=True)
+        with Path("log-requests").open("a") as requests:
+            requests.write("allow\n" if "--allow-escape-sequences" in args else "refused\n")
+        log = bytes.fromhex(os.environ["FIXTURE_INCIDENT"])
+        if args == ["api", "repos/fixture/repo/actions/jobs/714/logs"] and b"\x1b" in log:
+            sys.exit("synthetic terminal escape refusal")
+        assert args == ["api", "repos/fixture/repo/actions/jobs/714/logs", "--allow-escape-sequences"]
+        assert not any(stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr))
+        assert not os.environ.get("GH_FORCE_TTY") and os.environ.get("GH_PAGER") == "cat"
+        sys.stdout.buffer.write(log)
+        if os.environ.get("FIXTURE_LOG_FAILURE"):
+            sys.exit("synthetic private download diagnostic")
     elif args[:3] == ["run", "download", "42"]:
         directory = Path(args[args.index("--dir") + 1])
         if args[-2:] == ["--pattern", "release-digest-7-*"]:
@@ -174,6 +210,101 @@ class ActionsTest(unittest.TestCase):
                                 capture_output=True, text=True)
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
         self.assertEqual("healthy", (self.root / "observed-sample").read_text())
+
+    def incident_env(self, log=ANSI_LOG, **overrides):
+        source = {"head_branch": "main", "path": ".github/workflows/production-monitor.yml", "event": "schedule"}
+        return {**self.env, "GITHUB_SHA": self.env["PREVIOUS"], "OPERATION": "alert-ack", "ALERT_RUN": "701-3",
+                "FIXTURE_DELIVERY": "713-2", "FIXTURE_INCIDENT": log.hex(), "FIXTURE_RECEIPT_JOB": "{}",
+                "FIXTURE_RECEIPT_SOURCE": json.dumps(source), "GH_FORCE_TTY": "100%", **overrides}
+
+    def run_incident(self, env):
+        return subprocess.run(["bash", str(RELEASE / "actions.sh")], cwd=self.root, env=env,
+                              capture_output=True, text=True)
+
+    def test_ansi_job_log_confirms_only_its_leased_delivery(self):
+        env = self.incident_env()
+        result = self.run_incident(env)
+        self.assertEqual(0, result.returncode, "log access: " + (self.root / "log-requests").read_text().strip())
+        self.assertEqual("701-3 713-2", (self.root / "acknowledged-incident").read_text())
+        self.assertEqual("", result.stdout + result.stderr)
+        self.assertEqual(0, self.run_incident(env).returncode)
+        self.assertEqual(["allow"], (self.root / "log-requests").read_text().splitlines())
+
+    def test_scheduled_reconciliation_does_not_emit_confirmed_incident_again(self):
+        env = self.incident_env(OPERATION="monitor", MONITOR_ENABLED="enabled", FIXTURE_OBSERVER="1")
+        for _ in range(2):
+            result = self.run_incident(env)
+            self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+            self.assertEqual("", result.stdout + result.stderr)
+        self.assertEqual("701-3 713-2", (self.root / "acknowledged-incident").read_text())
+        self.assertEqual("healthy", (self.root / "observed-sample").read_text())
+        self.assertEqual(["allow"], (self.root / "log-requests").read_text().splitlines())
+        self.assertFalse((self.root / "duplicate-claim").exists())
+        self.assertFalse((self.root / "outputs").exists())
+
+    def test_release_reconciliation_accepts_manual_delivery(self):
+        source = {"head_branch": "main", "path": ".github/workflows/deploy.yml", "event": "workflow_dispatch"}
+        self.env.update(self.incident_env(FIXTURE_RECEIPT_SOURCE=json.dumps(source), OPERATION="release"))
+        result = self.release("frontend.txt")
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertEqual("701-3 713-2", (self.root / "acknowledged-incident").read_text())
+        self.assertTrue((self.root / "captured-request.json").exists())
+
+    def test_rejects_untrusted_run_or_job_before_reading_logs(self):
+        for fixture in (
+            {"FIXTURE_DELIVERY": "713-3"},
+            {"FIXTURE_RECEIPT_SOURCE": json.dumps({"head_branch": "branch", "path": ".github/workflows/deploy.yml", "event": "workflow_dispatch"})},
+            {"FIXTURE_RECEIPT_SOURCE": json.dumps({"head_branch": "main", "path": ".github/workflows/deploy.yml", "event": "push"})},
+            {"FIXTURE_RECEIPT_SOURCE": json.dumps({"head_branch": "main", "path": ".github/workflows/other.yml", "event": "schedule"})},
+            {"FIXTURE_RECEIPT_JOB": json.dumps({"name": "other"})},
+            {"FIXTURE_RECEIPT_JOB": json.dumps({"conclusion": "success"})},
+            {"FIXTURE_RECEIPT_JOB": json.dumps({"steps": [{"name": "Emit guarded release incident", "conclusion": "success"}]})},
+            {"FIXTURE_DUPLICATE_JOB": "1"},
+        ):
+            with self.subTest(fixture=fixture):
+                self.assertNotEqual(0, self.run_incident(self.incident_env(**fixture)).returncode)
+                self.assertFalse((self.root / "log-requests").exists())
+                self.assertFalse((self.root / "acknowledged-incident").exists())
+
+    def test_rejects_mismatched_job_identity(self):
+        for job in ({"run_id": 712}, {"run_attempt": 1}, {"run_attempt": None}, {"run_attempt": "2"}, {"id": "714"}):
+            with self.subTest(job=job):
+                result = self.run_incident(self.incident_env(FIXTURE_RECEIPT_JOB=json.dumps(job)))
+                self.assertNotEqual(0, result.returncode)
+                self.assertFalse((self.root / "log-requests").exists())
+                self.assertFalse((self.root / "acknowledged-incident").exists())
+
+    def test_rejects_impossible_timestamp(self):
+        log = RECEIPT.replace(b"12-30", b"02-30")
+        self.assertNotEqual(0, self.run_incident(self.incident_env(log)).returncode)
+        self.assertFalse((self.root / "acknowledged-incident").exists())
+
+    def test_rejects_malformed_or_ambiguous_receipts(self):
+        for case, log in {
+            "missing": LOG_PREFIX + b"no receipt\r\n",
+            "wrong event": RECEIPT.replace(b"701-3", b"702-3"),
+            "same receipt twice": RECEIPT * 2,
+            "conflicting receipt": RECEIPT + RECEIPT.replace(b"701-3", b"702-3"),
+            "arbitrary prefix": LOG_PREFIX + b"untrusted " + RECEIPT,
+            "no runner timestamp": RECEIPT[len(LOG_PREFIX):],
+            "trailing whitespace": RECEIPT.replace(b"\r\n", b" \r\n"),
+            "partial line": RECEIPT[:-2],
+            "SGR inserted": RECEIPT.replace(b"receipt", b"\x1b[31mreceipt"),
+            "OSC across lines": LOG_PREFIX + b"\x1b]0;not a receipt\r\n" + RECEIPT + LOG_PREFIX + b"\x07\r\n",
+            "C1 OSC across lines": LOG_PREFIX + "\u009d".encode() + b"\n" + RECEIPT,
+            "carriage return": RECEIPT.replace(b"receipt", b"masked\rreceipt"),
+        }.items():
+            with self.subTest(case=case):
+                result = self.run_incident(self.incident_env(log))
+                self.assertNotEqual(0, result.returncode)
+                self.assertEqual("", result.stdout + result.stderr)
+                self.assertFalse((self.root / "acknowledged-incident").exists())
+
+    def test_rejects_valid_looking_partial_download(self):
+        result = self.run_incident(self.incident_env(FIXTURE_LOG_FAILURE="1"))
+        self.assertNotEqual(0, result.returncode)
+        self.assertEqual("", result.stdout + result.stderr)
+        self.assertFalse((self.root / "acknowledged-incident").exists())
 
     def test_observer_mode_does_not_upload_a_release(self):
         self.env["OBSERVER_DENIES_WATCHDOG"] = "1"
