@@ -28,8 +28,8 @@
               GROUP BY 1) s))"
 
 验证口径（票面）：解析零异常 + 按 name 计数与 SQL 聚合对照一致。
-无法解码或顶层不是 JSON 对象的行按从 1 开始的物理行号记录异常，诊断只包含行号和原因。
-空行占用物理行号。空行和上述畸形行均跳过回放计数，后续有效行照常聚合。
+dump 支持 LF、CRLF 和单独的 CR，分块读取并按物理行严格解码 UTF-8。编码无效、JSON 无法解析或顶层不是对象的行按从 1 开始的物理行号记录异常，诊断只包含行号和原因。
+空行和仅含空白的行占用物理行号。空白行和上述畸形行均跳过回放计数，后续有效行照常聚合。
 对照用 raw 口径（不排除 flush_memory，与 SQL 同口径）；断言器口径
 （排除 flush_memory）单独披露，佐证排除规则实际生效。
 
@@ -41,8 +41,9 @@ from __future__ import annotations
 import argparse
 import collections
 import json
+import re
 import sys
-from typing import List, Optional
+from typing import BinaryIO, Iterator, List, Optional
 
 import profile_assertor as pa
 
@@ -69,13 +70,42 @@ def _aggregate(parsed_blocks_list):
         {"per_name": dict(cmp_name)}
 
 
+def _iter_physical_lines(stream: BinaryIO) -> Iterator[bytes]:
+    """分块读取原始字节，逐行保留物理行结束符。"""
+    line_endings = re.compile(rb"\r\n?|\n")
+    pending = bytearray()
+    trailing_cr = b""
+    while chunk := stream.read(64 * 1024):
+        chunk = trailing_cr + chunk
+        trailing_cr = b""
+        # 块尾的 CR 留到下一块，以便识别跨块的 CRLF。
+        if chunk.endswith(b"\r"):
+            chunk, trailing_cr = chunk[:-1], b"\r"
+        start = 0
+        for ending in line_endings.finditer(chunk):
+            end = ending.end()
+            pending.extend(chunk[start:end])
+            yield bytes(pending)
+            pending.clear()
+            start = end
+        pending.extend(chunk[start:])
+    pending.extend(trailing_cr)
+    if pending:
+        yield bytes(pending)
+
+
 def run_replay(dump_path: str, sql_agg_path: str, out_path: Optional[str] = None) -> dict:
     rows = 0
     parse_errors: List[str] = []
     parsed_blocks_list = []
     msg_status_dist = collections.Counter()
-    with open(dump_path, encoding="utf-8") as fh:
-        for line_number, line in enumerate(fh, start=1):
+    with open(dump_path, "rb") as fh:
+        for line_number, raw_line in enumerate(_iter_physical_lines(fh), start=1):
+            try:
+                line = raw_line.decode("utf-8", errors="strict")
+            except UnicodeDecodeError:
+                parse_errors.append(f"第 {line_number} 行：UTF-8 解码错误")
+                continue
             if not line.strip():
                 continue
             try:
