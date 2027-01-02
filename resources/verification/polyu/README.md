@@ -29,9 +29,13 @@ requires an npm registry that serves the audit endpoint.
   data provide deterministic evidence for plumbing.
 - The database check installs the current schema and seed files into a fresh
   database. A separate database gets the schema immediately preceding the
-  two tool governance migrations, a synthetic conversation, both migrations
-  twice, and read/write assertions. A third database restores the pre-upgrade
-  dump and checks the old schema and data.
+  two tool governance migrations, a synthetic conversation, and two runs
+  of both tool migrations and the memory confirmation migration. The check
+  compares the new memory columns and index with the fresh database and
+  verifies that rollback refuses to remove recorded confirmation data.
+  A third database restores the pre-upgrade dump and checks the old schema
+  and data. It also tests rollback without confirmation data and verifies
+  that a conflicting column causes the entire upgrade to roll back.
 - The ES gate checks the real repository Dockerfile and IK archive, then
   changes only the FROM version in a temporary fixture and requires the
   specific mismatch failure. `--es-only` runs this gate without starting the

@@ -16,9 +16,11 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 OLD_SCHEMA_REVISION = "c19e2d27217a2fac4fb8d4f41c468220367f0801"
+MEMORY_MIGRATION = "270101_agent_memory_forget_confirmation.sql"
 MIGRATIONS = (
     "261112_agent_tool_call.sql",
     "261112_agent_tool_permission.sql",
+    MEMORY_MIGRATION,
 )
 ES_DOCKERFILE = "resources/docker/polyu-es-stack-9.4.2.Dockerfile"
 ES_CHECK = "resources/docker/check-es-plugin-compat.py"
@@ -325,6 +327,8 @@ class Run:
                 VALUES ('984','982','980','983',0,'fixture','ALLOW','done');
             INSERT INTO t_agent_tool_permission (id, role, tool_id, decision)
                 VALUES ('985','user','mcp:fixture','DENY');
+            UPDATE t_agent_message SET memory_review='PENDING', memory_review_targets='986' WHERE id='983';
+            INSERT INTO t_agent_memory_cursor (user_id, forget_message_id) VALUES ('980','983');
         """.encode(), "legacy")
         migrate()
         self.sql("upgrade-restore", f"""
@@ -341,7 +345,57 @@ class Run:
                     THEN RAISE EXCEPTION 'restored schema contains new tables'; END IF;
             END $$;
         """.encode(), "restored")
-        return f"Restored a pre-upgrade logical dump of {OLD_SCHEMA_REVISION}; {len(MIGRATIONS)} scripts passed both runs"
+        self.memory_migration()
+        return (f"Restored a pre-upgrade logical dump of {OLD_SCHEMA_REVISION}; "
+                f"{len(MIGRATIONS)} scripts passed both runs and memory rollback guards passed")
+
+    def memory_migration(self):
+        root = ROOT / "resources/database"
+        upgrade = (root / "upgrades/v2.0.0" / MEMORY_MIGRATION).read_bytes()
+        rollback = (root / "rollbacks" / MEMORY_MIGRATION).read_bytes()
+
+        def catalog(database):
+            result = self.capture([*self.compose_args, "exec", "-T", "db", "psql", "-XAt",
+                                   "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", database], input="""
+                SELECT attrelid::regclass, attname, format_type(atttypid, atttypmod),
+                       attnotnull, atthasdef, attcollation::regcollation, attidentity, attgenerated
+                FROM pg_attribute
+                WHERE attnum > 0 AND NOT attisdropped AND (
+                  (attrelid='public.t_agent_message'::regclass AND attname IN ('memory_review','memory_review_targets'))
+                  OR (attrelid='public.t_agent_memory_cursor'::regclass AND attname='forget_message_id'))
+                ORDER BY attname;
+                SELECT pg_get_indexdef(indexrelid), indisvalid, indisready
+                FROM pg_index WHERE indexrelid=to_regclass('public.idx_agent_memory_review_pending');
+            """)
+            require(result.returncode == 0, f"cannot inspect memory schema in {database}")
+            return result.stdout.splitlines()
+
+        def rejected(database, script, reason):
+            result = self.capture([*self.compose_args, "exec", "-T", "db", "psql", "-X",
+                                   "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", database],
+                                  input=script.decode())
+            require(result.returncode == 3 and reason in result.stdout,
+                    f"expected migration guard in {database}: {reason}; got {result.stdout}")
+
+        fresh = catalog("ragent")
+        require(len(fresh) == 4 and catalog("legacy") == fresh, "fresh and upgraded memory schemas differ")
+        require(not catalog("restored"), "pre-upgrade backup contains new memory structures")
+        rejected("legacy", rollback, "存在长期记忆确认状态、目标或遗忘边界")
+        self.sql("upgrade-restore", b"""
+            DO $$ BEGIN
+                IF NOT EXISTS (SELECT FROM t_agent_message WHERE id='983'
+                               AND memory_review='PENDING' AND memory_review_targets='986')
+                   OR NOT EXISTS (SELECT FROM t_agent_memory_cursor WHERE user_id='980' AND forget_message_id='983')
+                   THEN RAISE EXCEPTION 'memory state lost'; END IF;
+            END $$;
+        """, "legacy")
+        self.sql("upgrade-restore", upgrade, "restored")
+        self.sql("upgrade-restore", rollback, "restored")
+        require(not catalog("restored"), "empty memory rollback left schema changes")
+        self.sql("upgrade-restore", b"ALTER TABLE t_agent_message ADD COLUMN memory_review integer;", "restored")
+        conflict = catalog("restored")
+        rejected("restored", upgrade, "长期记忆确认列与预期结构冲突")
+        require(catalog("restored") == conflict, "rejected upgrade left partial schema changes")
 
     def ready(self):
         self.compose("stack-readiness", "up", "-d", "--wait", "--wait-timeout", "100", "web")
