@@ -224,3 +224,36 @@ class TestReplay:
             assert marker not in output
             assert "合成解码异常" not in output
             assert "Traceback" not in output
+
+    @pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+    def test_rejects_non_json_numbers_but_keeps_quoted_values(self, case, capsys, constant):
+        dump, agg, out = case
+        first, *rest = dump.read_text(encoding="utf-8").splitlines()
+        valid = json.loads(first)
+        valid["extra"] = constant
+        invalid = '{"synthetic_marker": [' + constant + ']}'
+        dump.write_text("\n".join([json.dumps(valid), "", invalid, *rest]), encoding="utf-8")
+
+        assert replay.main(["--dump", str(dump), "--sql-agg", str(agg),
+                            "--out", str(out)]) == 1
+        stdout, stderr = capsys.readouterr()
+        assert stdout.strip() == "[replay] rows=3 parse_errors=1 mismatches=0 -> FAIL"
+        assert not stderr
+        report = out.read_text(encoding="utf-8")
+        assert report.count("第 3 行：无法解码 JSON") == 1
+        assert "- 对照结论：一致。" in report
+        assert "synthetic_marker" not in report
+
+    @pytest.mark.parametrize("bad_status", [None, 1, [], {}, "  "])
+    def test_invalid_message_status_cannot_break_report(self, case, bad_status):
+        dump, agg, out = case
+        write_jsonl(dump, [{"message_status": bad_status}, {}, *DUMP_ROWS])
+        result = replay.run_replay(str(dump), str(agg), str(out))
+        assert result["rows"] == 3
+        assert result["parse_errors"] == 2
+        assert result["error_samples"] == [
+            "第 1 行：message_status 必须是非空字符串",
+            "第 2 行：message_status 必须是非空字符串",
+        ]
+        assert result["mismatches"] == []
+        assert "- 对照结论：一致。" in out.read_text(encoding="utf-8")

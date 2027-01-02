@@ -29,6 +29,7 @@
 
 验证口径（票面）：解析零异常 + 按 name 计数与 SQL 聚合对照一致。
 dump 支持 LF、CRLF 和单独的 CR，分块读取并按物理行严格解码 UTF-8。编码无效、JSON 无法解析或顶层不是对象的行按从 1 开始的物理行号记录异常，诊断只包含行号和原因。
+非标准数值常量 NaN、Infinity、-Infinity 按 JSON 解码错误处理。message_status 缺失或不是非空字符串时，按行报告并跳过。
 空行和仅含空白的行占用物理行号。空白行和上述畸形行均跳过回放计数，后续有效行照常聚合。
 对照用 raw 口径（不排除 flush_memory，与 SQL 同口径）；断言器口径
 （排除 flush_memory）单独披露，佐证排除规则实际生效。
@@ -94,6 +95,10 @@ def _iter_physical_lines(stream: BinaryIO) -> Iterator[bytes]:
         yield bytes(pending)
 
 
+def _reject_constant(value: str) -> None:
+    raise ValueError("非标准 JSON 数值常量")
+
+
 def run_replay(dump_path: str, sql_agg_path: str, out_path: Optional[str] = None) -> dict:
     rows = 0
     parse_errors: List[str] = []
@@ -109,15 +114,19 @@ def run_replay(dump_path: str, sql_agg_path: str, out_path: Optional[str] = None
             if not line.strip():
                 continue
             try:
-                row = json.loads(line)
+                row = json.loads(line, parse_constant=_reject_constant)
             except (ValueError, RecursionError):
                 parse_errors.append(f"第 {line_number} 行：无法解码 JSON")
                 continue
             if not isinstance(row, dict):
                 parse_errors.append(f"第 {line_number} 行：JSON 顶层必须是对象")
                 continue
+            status = row.get("message_status")
+            if not isinstance(status, str) or not status.strip():
+                parse_errors.append(f"第 {line_number} 行：message_status 必须是非空字符串")
+                continue
             rows += 1
-            msg_status_dist[row.get("message_status")] += 1
+            msg_status_dist[status] += 1
             try:
                 # 解析面全走断言器：parse_blocks（结构）+ extract_tool_profile
                 # 双口径（raw 空排除集=校验全部 tool 块；默认排除集=断言器实跑口径）
@@ -171,7 +180,7 @@ def _write_report(path: str, result: dict, sql_agg: dict) -> None:
     lines = [
         "# 轨迹画像断言器回放验证报告（#488 T3 §6）",
         "",
-        f"- 回放范围：本地库 t_agent_message 含 tool 块消息（polyu-pg 容器 5434/ragent，只读 SELECT）",
+        "- 回放范围：输入文件中的消息记录，与提供的 SQL 聚合结果对照。",
         f"- 回放行数：{result['rows']}",
         f"- 解析异常：{result['parse_errors']}"
         + ("。" if not result["parse_errors"]

@@ -84,13 +84,28 @@ def test_offline_entry_point_preserves_pytest_imports(tmp_path):
     assert completed.stdout.count("[offline] selftest:") == 2
 
 
-def run_offline(tmp_path, tests, **env):
+def test_offline_entry_point_requires_trace_integrity_suite(tmp_path):
+    completed = run_offline(
+        tmp_path,
+        "def test_pass():\n    assert True\n",
+        trace_tests="def test_corrupt_trace():\n    assert False\n",
+    )
+
+    assert completed.returncode == 1, completed.stdout + completed.stderr
+    assert "1 failed, 1 passed" in completed.stdout
+    assert "[offline] 三组离线检查均通过。" not in completed.stdout
+
+
+def run_offline(tmp_path, tests, *, trace_tests=None, **env):
     evaluation = tmp_path / "evaluation"
     (evaluation / "profile_assertion").mkdir(parents=True)
     (evaluation / "gate_votes").mkdir()
+    (evaluation / "trace_integrity").mkdir()
     wrapper = evaluation / "verify_offline.py"
     shutil.copyfile(Path(__file__).resolve().parents[1] / wrapper.name, wrapper)
     (evaluation / "gate_votes" / "test_fixture.py").write_text("import pytest\n\n" + tests)
+    if trace_tests is not None:
+        (evaluation / "trace_integrity" / "test_trace.py").write_text(trace_tests)
     for suite in ("calibrate_judge_input", "eval_probe_admin"):
         (evaluation / f"{suite}.py").write_text(f"print('[selftest] {suite}: 1 checks, 0 failed')\n")
 
