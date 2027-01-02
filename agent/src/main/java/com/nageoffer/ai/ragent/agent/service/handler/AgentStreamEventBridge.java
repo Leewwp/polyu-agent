@@ -38,7 +38,7 @@ import com.nageoffer.ai.ragent.agent.tool.AgentToolCatalog.ResolvedCatalog;
 import com.nageoffer.ai.ragent.agent.tool.AgentToolExecutionFacts;
 import com.nageoffer.ai.ragent.agent.tool.AgentToolExecutionFacts.ToolBatchFact;
 import com.nageoffer.ai.ragent.agent.tool.AgentToolExecutionFacts.ToolFact;
-import com.nageoffer.ai.ragent.agent.tool.AgentToolSourceStash;
+import com.nageoffer.ai.ragent.agent.tool.KnowledgeSearchTool;
 import com.nageoffer.ai.ragent.framework.web.SseEmitterSender;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.event.AgentEvent;
@@ -71,6 +71,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 
+import static com.nageoffer.ai.ragent.agent.tool.AgentToolExecutionFacts.callKey;
+
 /**
  * AgentScope 事件流 → SSE 协议转换，负责增量转发、轨迹落库与取消收尾
  */
@@ -87,7 +89,6 @@ public class AgentStreamEventBridge {
      * 工具结果截断上限
      */
     private static final int TOOL_RESULT_MAX_CHARS = 64_000;
-    private static final String FALLBACK_CALL_KEY = "__anonymous__";
     /**
      * 中断时的用户提示，写操作可能已经发出去，一律提醒核对再重试；按本轮回答语言出双语变体
      */
@@ -142,6 +143,7 @@ public class AgentStreamEventBridge {
     private String fallbackText = "";
 
     private final List<AgentBlock> blocks = new ArrayList<>();
+    private final Set<String> seenToolIds = new LinkedHashSet<>();
     private final Map<String, AgentBlock> openToolBlocks = new HashMap<>();
     private final Map<String, StringBuilder> toolResultBuffers = new HashMap<>();
 
@@ -430,7 +432,6 @@ public class AgentStreamEventBridge {
         synchronized (stateLock) {
             sealOpenTextBlock();
             AgentBlock block = createAndAddToolBlock(toolName, event.getToolCallId());
-            block.setStatus(AgentToolStatus.PENDING.value());
             block.setCallIndex(facts.callIndexOf(event.getToolCallId()));
             openToolBlocks.put(callKey(event.getToolCallId()), block);
             progress = AgentToolProgress.of(block);
@@ -456,6 +457,14 @@ public class AgentStreamEventBridge {
                 block = createAndAddToolBlock(toolName, event.getToolCallId());
                 openToolBlocks.put(callKey, block);
             }
+            ToolFact fact = facts.toolFact(event.getToolCallId());
+            fact.observeName(toolName);
+            if (AgentToolStatus.RUNNING.value().equals(block.getStatus())) {
+                fact.markAmbiguous();
+            }
+            if (fact.ambiguous()) {
+                return;
+            }
             block.setCallIndex(facts.callIndexOf(event.getToolCallId()));
             block.setStatus(AgentToolStatus.RUNNING.value());
             ToolBatchFact batch = facts.currentBatch();
@@ -472,6 +481,11 @@ public class AgentStreamEventBridge {
             return;
         }
         synchronized (stateLock) {
+            ToolFact fact = facts.toolFact(event.getToolCallId());
+            fact.observeName(event.getToolCallName());
+            if (fact.ambiguous()) {
+                return;
+            }
             StringBuilder buffer = toolResultBuffers.computeIfAbsent(callKey(event.getToolCallId()),
                     ignored -> new StringBuilder());
             // 超出上限的部分不再缓冲，截断后缀不会落库也不展示
@@ -493,20 +507,20 @@ public class AgentStreamEventBridge {
             sealOpenTextBlock();
             String callKey = callKey(event.getToolCallId());
             StringBuilder buffer = toolResultBuffers.remove(callKey);
-            AgentBlock block = openToolBlocks.remove(callKey);
-            if (block == null) {
-                // 没有开头事件，补建块以保留记录，但无批次也无耗时
-                log.warn("工具结束事件没有对应的开头事件, taskId: {}, tool: {}, toolCallId: {}",
-                        runHandle.getTaskId(), toolName, event.getToolCallId());
+            ToolFact fact = facts.toolFact(event.getToolCallId());
+            fact.observeName(toolName);
+            AgentBlock block = openToolBlocks.get(callKey);
+            if (block == null && !seenToolIds.contains(callKey)) {
                 block = createAndAddToolBlock(toolName, event.getToolCallId());
             }
+            if (block == null || fact.ambiguous()) {
+                facts.sources().take(event.getToolCallId());
+                return;
+            }
+            openToolBlocks.remove(callKey);
             block.setStatus(AgentToolStatus.of(event.getState()).value());
             block.setResult(buffer == null ? null : StrUtil.sub(buffer.toString(), 0, TOOL_RESULT_MAX_CHARS));
-            // 工具执行线程暂存的检索来源在此挂块：随 blocks JSON 落库、随本帧 SSE 透传，零新事件类型
-            List<AgentBlockSource> sources = AgentToolSourceStash.take(event.getToolCallId());
-            if (sources != null) {
-                block.setSources(sources);
-            }
+            applyToolSources(block);
             applyExecutionTimes(block);
             progress = AgentToolProgress.of(block);
         }
@@ -540,12 +554,18 @@ public class AgentStreamEventBridge {
     private AgentBlock createAndAddToolBlock(String toolName, String toolCallId) {
         AgentBlock block = AgentBlock.builder()
                 .kind(AgentBlock.KIND_TOOL)
+                .status(AgentToolStatus.PENDING.value())
                 .at(LocalDateTime.now(clock).format(BLOCK_TIME))
                 .name(toolName)
                 .displayName(catalog.displayNameOf(toolName))
                 // 记录真实 id，空值不落
                 .toolCallId(StrUtil.blankToDefault(toolCallId, null))
                 .build();
+        ToolFact fact = facts.toolFact(toolCallId);
+        fact.observeName(toolName);
+        if (!seenToolIds.add(callKey(toolCallId))) {
+            fact.markAmbiguous();
+        }
         blocks.add(block);
         return block;
     }
@@ -571,13 +591,6 @@ public class AgentStreamEventBridge {
         }
         block.setDurationMs(duration);
         block.setDurationSource(AgentBlock.DURATION_SOURCE_TOOL);
-    }
-
-    /**
-     * toolCallId 为空时用固定 key 兜底
-     */
-    private String callKey(String toolCallId) {
-        return StrUtil.blankToDefault(toolCallId, FALLBACK_CALL_KEY);
     }
 
     private void onHint(String hint) {
@@ -719,10 +732,6 @@ public class AgentStreamEventBridge {
         }
     }
 
-    /**
-     * 调用方需持 stateLock：封口文本块、未完工具收口、剔除空文本块
-     * 没等到结束事件但工具体已返回的块放进 returned，由调用方出锁补发
-     */
     private List<AgentBlock> settleBlocks(List<AgentToolProgress> returned) {
         sealOpenTextBlock();
         List<AgentBlock> settled = new ArrayList<>(blocks.size());
@@ -744,19 +753,33 @@ public class AgentStreamEventBridge {
 
     /**
      * 框架整批回来才发结束事件，同批有工具没回来就被停止时，已返回的那条按它自己的结果收口，没返回的判 interrupted
-     * 返回 true 表示按返回结果收口；调用方需持 stateLock
      */
     private boolean settleOpenToolBlock(AgentBlock block) {
-        // 可能已进过工具体，补上真实起止
+        ToolFact fact = facts.toolFact(block.getToolCallId());
+        ToolResultBlock result = fact.result();
+        if (fact.ambiguous()) {
+            facts.sources().take(block.getToolCallId());
+            block.setStatus(AgentToolStatus.INTERRUPTED.value());
+            return true;
+        }
         applyExecutionTimes(block);
-        ToolResultBlock result = facts.toolFact(block.getToolCallId()).result();
         if (result == null) {
             block.setStatus(AgentToolStatus.INTERRUPTED.value());
+            applyToolSources(block);
             return false;
         }
         block.setStatus(AgentToolStatus.of(result.getState()).value());
         block.setResult(resultTextOf(result));
+        applyToolSources(block);
         return true;
+    }
+
+    private void applyToolSources(AgentBlock block) {
+        List<AgentBlockSource> sources = facts.sources().take(block.getToolCallId());
+        if (sources != null && KnowledgeSearchTool.TOOL_NAME.equals(block.getName())
+                && AgentToolStatus.DONE.value().equals(block.getStatus())) {
+            block.setSources(sources);
+        }
     }
 
     /**

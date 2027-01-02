@@ -25,8 +25,8 @@ import java.util.concurrent.ConcurrentMap;
 
 /**
  * 工具执行线程 -> 流事件桥的来源旁路：agentscope ToolResultBlock 只承载文本，
- * 结构化来源按 toolCallId 暂存到这里，onToolEnd 收尾工具块时取走挂到 AgentBlock.sources。
- * 键为全局唯一雪花 id，正常毫秒级被取走；上界触顶整表清空兜底，不引入逐出序
+ * 结构化来源按工具调用 ID 暂存在本轮，流收尾工具块时取走挂到 AgentBlock.sources。
+ * 工具调用 ID 由模型提供，允许跨轮重复；暂存随本轮事实一起释放。
  */
 public final class AgentToolSourceStash {
 
@@ -35,36 +35,26 @@ public final class AgentToolSourceStash {
      */
     private static final int MAX_ENTRIES = 512;
 
-    private static final ConcurrentMap<String, List<AgentBlockSource>> STASH = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, List<AgentBlockSource>> stashedSources = new ConcurrentHashMap<>();
 
-    private AgentToolSourceStash() {
-    }
-
-    public static void put(String toolCallId, List<AgentBlockSource> sources) {
+    public void put(String toolCallId, List<AgentBlockSource> sources) {
         if (toolCallId == null || toolCallId.isBlank() || sources == null || sources.isEmpty()) {
             return;
         }
-        if (STASH.size() >= MAX_ENTRIES) {
-            STASH.clear();
+        if (stashedSources.size() >= MAX_ENTRIES) {
+            stashedSources.clear();
         }
-        STASH.put(toolCallId, sources);
+        stashedSources.putIfAbsent(toolCallId, sources);
     }
 
     /**
      * 取出即移除：来源只被消费一次，取走的挂块，没取走的（流异常中断）就地作废
      */
-    public static List<AgentBlockSource> take(String toolCallId) {
+    public List<AgentBlockSource> take(String toolCallId) {
         if (toolCallId == null || toolCallId.isBlank()) {
             return null;
         }
-        List<AgentBlockSource> sources = STASH.remove(toolCallId);
+        List<AgentBlockSource> sources = stashedSources.remove(toolCallId);
         return sources == null || sources.isEmpty() ? null : sources;
-    }
-
-    /**
-     * 测试与兜底清场用
-     */
-    public static void reset() {
-        STASH.clear();
     }
 }

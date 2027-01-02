@@ -18,7 +18,6 @@
 package com.nageoffer.ai.ragent.agent.tool;
 
 import com.nageoffer.ai.ragent.agent.dto.AgentBlockSource;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -28,46 +27,71 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class AgentToolSourceStashTest {
 
-    @AfterEach
-    void cleanUp() {
-        AgentToolSourceStash.reset();
-    }
+    private final AgentToolSourceStash stash = new AgentToolSourceStash();
 
     @Test
     void putThenTakeReturnsSourcesAndRemovesEntry() {
         List<AgentBlockSource> sources = List.of(AgentBlockSource.builder().docId("doc-1").docName("图书馆指南").excerpt("开放时间…").build());
-        AgentToolSourceStash.put("call-1", sources);
+        stash.put("call-1", sources);
 
-        assertThat(AgentToolSourceStash.take("call-1")).isEqualTo(sources);
+        assertThat(stash.take("call-1")).isEqualTo(sources);
         // 取出即移除：第二次取为空
-        assertThat(AgentToolSourceStash.take("call-1")).isNull();
+        assertThat(stash.take("call-1")).isNull();
     }
 
     @Test
     void blankKeyOrEmptySourcesIsIgnored() {
-        AgentToolSourceStash.put(null, List.of(AgentBlockSource.builder().docId("doc-1").docName("n").excerpt("e").build()));
-        AgentToolSourceStash.put(" ", List.of(AgentBlockSource.builder().docId("doc-1").docName("n").excerpt("e").build()));
-        AgentToolSourceStash.put("call-2", List.of());
+        stash.put(null, List.of(AgentBlockSource.builder().docId("doc-1").docName("n").excerpt("e").build()));
+        stash.put(" ", List.of(AgentBlockSource.builder().docId("doc-1").docName("n").excerpt("e").build()));
+        stash.put("call-2", List.of());
 
-        assertThat(AgentToolSourceStash.take(null)).isNull();
-        assertThat(AgentToolSourceStash.take(" ")).isNull();
-        assertThat(AgentToolSourceStash.take("call-2")).isNull();
+        assertThat(stash.take(null)).isNull();
+        assertThat(stash.take(" ")).isNull();
+        assertThat(stash.take("call-2")).isNull();
     }
 
     @Test
     void takeUnknownKeyReturnsNull() {
-        assertThat(AgentToolSourceStash.take("no-such-call")).isNull();
+        assertThat(stash.take("no-such-call")).isNull();
     }
 
     @Test
     void overflowClearsAllEntries() {
         List<AgentBlockSource> sources = List.of(AgentBlockSource.builder().docId("doc-1").docName("n").excerpt("e").build());
-        IntStream.rangeClosed(1, 512).forEach(i -> AgentToolSourceStash.put("call-" + i, sources));
+        IntStream.rangeClosed(1, 512).forEach(i -> stash.put("call-" + i, sources));
 
         // 第 513 次 put 触顶清空：连最早那条也一起没了，只留新放进来的
-        AgentToolSourceStash.put("call-513", sources);
+        stash.put("call-513", sources);
 
-        assertThat(AgentToolSourceStash.take("call-1")).isNull();
-        assertThat(AgentToolSourceStash.take("call-513")).isEqualTo(sources);
+        assertThat(stash.take("call-1")).isNull();
+        assertThat(stash.take("call-513")).isEqualTo(sources);
+    }
+
+    @Test
+    void lateSourcesWithTheSameCallIdStayInTheirOriginalRun() {
+        AgentToolSourceStash laterRun = new AgentToolSourceStash();
+        List<AgentBlockSource> oldSources = List.of(AgentBlockSource.builder().docId("old-doc").build());
+        List<AgentBlockSource> newSources = List.of(AgentBlockSource.builder().docId("new-doc").build());
+        laterRun.put("same-call", newSources);
+        stash.put("same-call", oldSources);
+
+        assertThat(laterRun.take("same-call")).isEqualTo(newSources);
+        assertThat(laterRun.take("same-call")).isNull();
+        assertThat(stash.take("same-call")).isEqualTo(oldSources);
+    }
+
+    @Test
+    void overflowIsConfinedToTheRunAtCapacity() {
+        AgentToolSourceStash other = new AgentToolSourceStash();
+        List<AgentBlockSource> current = List.of(AgentBlockSource.builder().docId("current").build());
+        List<AgentBlockSource> separate = List.of(AgentBlockSource.builder().docId("other").build());
+        other.put("call-1", separate);
+        IntStream.rangeClosed(1, 512).forEach(i -> stash.put("call-" + i, current));
+        assertThat(stash.take("call-1")).isEqualTo(current);
+        stash.put("call-1", current);
+        stash.put("call-513", current);
+        IntStream.rangeClosed(1, 512).forEach(i -> assertThat(stash.take("call-" + i)).isNull());
+        assertThat(stash.take("call-513")).isEqualTo(current);
+        assertThat(other.take("call-1")).isEqualTo(separate);
     }
 }

@@ -1,6 +1,7 @@
 import type {
   AgentBlock,
   AgentBlockUI,
+  AgentConfirmCall,
   AgentConfirmStatus,
   AgentTextBlockSeal,
   AgentToolProgress,
@@ -96,14 +97,12 @@ function isOpenTool(block: AgentBlockUI): boolean {
  * 降级后果：同名并行且都没有 id 时 两条结果可能张冠李戴 但调用次数与状态推进不会错
  */
 function matchToolIndex(blocks: AgentBlockUI[], payload: AgentToolProgress): number {
-  if (payload.toolCallId) {
-    for (let i = blocks.length - 1; i >= 0; i -= 1) {
-      const block = blocks[i];
-      if (block.kind === "tool" && block.toolCallId === payload.toolCallId) return i;
-    }
-    return -1;
-  }
   if (payload.status === "pending") return -1;
+  if (payload.toolCallId) {
+    return blocks.findIndex((block) =>
+      isOpenTool(block) && block.toolCallId === payload.toolCallId && block.name === payload.name
+    );
+  }
   const expect = payload.status === "running" ? "pending" : "running";
   let fallback = -1;
   for (let i = 0; i < blocks.length; i += 1) {
@@ -201,18 +200,13 @@ export function applyConfirmStatus(
 ): AgentBlockUI[] {
   const card = blocks.find((block) => block.id === blockId && block.kind === "confirm");
   if (!card) return blocks;
-  const deniedCallIds = new Set(
-    status === "denied"
-      ? (card.calls ?? []).map((call) => call.toolCallId).filter((id) => id?.trim())
-      : []
-  );
+  const deniedCalls = status === "denied" ? card.calls ?? [] : [];
   return blocks.map((block) => {
     if (block === card) return { ...block, status };
     if (
       block.kind === "tool" &&
       block.status === "awaiting" &&
-      block.toolCallId &&
-      deniedCallIds.has(block.toolCallId)
+      deniedCalls.some((call) => matchesCall(block, call))
     ) {
       return { ...block, status: "denied" };
     }
@@ -247,41 +241,43 @@ export function replayBlock(block: AgentBlock, id: number): AgentBlockUI {
   };
 }
 
-/**
- * 确认卡按 toolCallId 认领本轮的工具块 逐项结局由卡片自己显示
- * 一轮可跨多条助手消息：待确认那条只有开了头的块 结果块在续跑那条 后者自然覆盖前者
- */
-export function claimByConfirm(turn: AgentTurn): Map<string, AgentBlockUI | undefined> {
-  const blocks = turn.assistants.flatMap((assistant) => assistant.blocks ?? []);
-  const claimed = new Map<string, AgentBlockUI | undefined>();
-  for (const block of blocks) {
-    if (block.kind !== "confirm") continue;
-    for (const call of block.calls ?? []) claimed.set(call.toolCallId, undefined);
-  }
-  for (const block of blocks) {
-    if (block.kind === "tool" && block.toolCallId && claimed.has(block.toolCallId)) {
-      claimed.set(block.toolCallId, block);
-    }
-  }
-  return claimed;
+function matchesCall(block: AgentBlockUI, call: AgentConfirmCall): boolean {
+  return block.kind === "tool" && Boolean(block.toolCallId?.trim() && block.name?.trim()) &&
+    block.toolCallId === call.toolCallId && block.name === call.name;
 }
 
-/**
- * 一轮里同一个 toolCallId 只该出现一次：挂起那条与续跑那条是一次调用的两个阶段
- * 留后不留前 —— 执行发生在用户点头之后 位置也该落在确认卡之后
- */
-function supersededBlockIds(turn: AgentTurn): Set<number> {
-  const latest = new Map<string, number>();
-  const superseded = new Set<number>();
-  for (const assistant of turn.assistants) {
-    for (const block of assistant.blocks ?? []) {
-      if (block.kind !== "tool" || !block.toolCallId) continue;
-      const prev = latest.get(block.toolCallId);
-      if (prev != null) superseded.add(prev);
-      latest.set(block.toolCallId, block.id);
+function matchToolOutcomes(turn: AgentTurn) {
+  const claimed = new Set<AgentBlockUI>();
+  const outcomes = new Map<AgentBlockUI, (AgentBlockUI | undefined)[]>();
+  turn.assistants.forEach((assistant, index) => {
+    const blocks = assistant.blocks ?? [];
+    const next = turn.assistants[index + 1]?.blocks ?? [];
+    for (const block of blocks) {
+      if (block.kind === "tool" && block.status === "awaiting" && block.name?.trim() && block.toolCallId?.trim()) {
+        if (next.some((item) => item.kind === "tool" && item.status !== "awaiting" &&
+          item.toolCallId === block.toolCallId && item.name === block.name)) {
+          claimed.add(block);
+        }
+      }
+      if (block.kind !== "confirm") continue;
+      const card = block;
+      const results = (card.calls ?? []).map((call) => {
+        const original = blocks.find((block) =>
+          (block.status === "awaiting" || block.status === "denied") && matchesCall(block, call)
+        );
+        if (original) claimed.add(original);
+        const resumed = next.find((block) =>
+          matchesCall(block, call) && (card.status === "approved"
+            ? block.status !== "awaiting"
+            : card.status === "denied" && block.status === "denied")
+        );
+        if (resumed?.status === "denied") claimed.add(resumed);
+        return resumed ?? original;
+      });
+      outcomes.set(card, results);
     }
-  }
-  return superseded;
+  });
+  return { claimed, outcomes };
 }
 
 // 同批才归一组：没有批次的块各算各的 按名字或时刻猜批次就是替后端编事实
@@ -350,22 +346,14 @@ function overlapped(group: AgentBlockUI[]): boolean | undefined {
  */
 export function buildTimelineRows(turn: AgentTurn): TraceRow[] {
   const rows: TraceRow[] = [];
-  const claimed = claimByConfirm(turn);
-  const superseded = supersededBlockIds(turn);
-  // 关联的未执行记录由确认卡展示，用户拒绝后已结算为 denied 的原工具块也不再单独成行。
-  const hidden = (block: AgentBlockUI) =>
-    superseded.has(block.id) ||
-    (block.kind === "tool" &&
-      (block.status === "awaiting" || block.status === "denied") &&
-      Boolean(block.toolCallId) &&
-      claimed.has(block.toolCallId as string));
+  const { claimed, outcomes } = matchToolOutcomes(turn);
   // 同批只要有一条要授权 整批就一起停下 卡里没有这条 它就只是随批等着 说它「待确认」是让用户去授权一件没人问他的事
   // 认不出 toolCallId 的老数据不表态：证不出它不在卡里 就不能改口
   const batchWaiting = (block: AgentBlockUI) =>
     block.kind === "tool" &&
     block.status === "awaiting" &&
     Boolean(block.toolCallId) &&
-    !claimed.has(block.toolCallId as string);
+    !claimed.has(block);
 
   if (turn.user) {
     rows.push({
@@ -390,10 +378,7 @@ export function buildTimelineRows(turn: AgentTurn): TraceRow[] {
         text: block.text,
         block,
         messageId: assistant.id,
-        outcomes:
-          block.kind === "confirm"
-            ? (block.calls ?? []).map((call) => claimed.get(call.toolCallId))
-            : undefined,
+        outcomes: outcomes.get(block),
         batchWaiting: batchWaiting(block) || undefined,
         streaming: block.id === activeId,
         // 文本块的耗时挂在自己身上 工具块那份由调用方按批次口径决定挂不挂
@@ -404,7 +389,7 @@ export function buildTimelineRows(turn: AgentTurn): TraceRow[] {
     let i = 0;
     while (i < blocks.length) {
       const block = blocks[i];
-      if (hidden(block)) {
+      if (claimed.has(block)) {
         i += 1;
         continue;
       }
@@ -418,7 +403,7 @@ export function buildTimelineRows(turn: AgentTurn): TraceRow[] {
       let j = i + 1;
       while (j < blocks.length) {
         const candidate = blocks[j];
-        if (hidden(candidate)) {
+        if (claimed.has(candidate)) {
           j += 1;
           continue;
         }

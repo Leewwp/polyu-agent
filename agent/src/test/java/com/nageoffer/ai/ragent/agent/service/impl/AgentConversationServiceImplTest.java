@@ -299,6 +299,22 @@ class AgentConversationServiceImplTest {
     }
 
     @Test
+    void denialRequiresBothMatchingIdAndKnownToolName() {
+        AgentBlock other = toolBlock("shared", "awaiting");
+        other.setName("search_knowledge");
+        AgentBlock unnamed = toolBlock("shared", "awaiting");
+        unnamed.setName(null);
+        AgentMessageDO message = confirmationWithTools(List.of("shared"), other, unnamed,
+                toolBlock("shared", "awaiting"));
+
+        service.settlePendingConfirm(CONVERSATION_ID, USER_ID, "m-4004", false);
+
+        assertThat(message.getBlocks()).extracting(AgentBlock::getStatus)
+                .containsExactly("awaiting", "awaiting", "denied", "denied");
+        verify(messageMapper).updateById(message);
+    }
+
+    @Test
     void shouldNotTreatApprovalAsToolSuccess() {
         AgentMessageDO message = confirmationWithTools(List.of("call-1"), toolBlock("call-1", "awaiting"));
 

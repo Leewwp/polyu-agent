@@ -1,0 +1,422 @@
+{
+  "matchNormal": {
+    "sse": [
+      {
+        "kind": "tool",
+        "toolCallId": "fixture-matchNormal",
+        "name": "search_knowledge",
+        "displayName": "知识库检索",
+        "status": "pending",
+        "at": "2034-08-01T00:00:00",
+        "callIndex": 0
+      },
+      {
+        "kind": "tool",
+        "toolCallId": "fixture-matchNormal",
+        "name": "search_knowledge",
+        "displayName": "知识库检索",
+        "status": "running",
+        "at": "2034-08-01T00:00:00",
+        "batchId": "task-0",
+        "callIndex": 0
+      },
+      {
+        "kind": "tool",
+        "toolCallId": "fixture-matchNormal",
+        "name": "search_knowledge",
+        "displayName": "知识库检索",
+        "status": "done",
+        "result": "kb-a",
+        "ok": true,
+        "at": "2034-08-01T00:00:00",
+        "batchId": "task-0",
+        "callIndex": 0,
+        "startedAt": 2037974400000,
+        "endedAt": 2037974400000,
+        "durationMs": 0,
+        "durationSource": "tool",
+        "sources": [
+          {
+            "docId": "doc-a",
+            "docName": "notice-a",
+            "excerpt": "excerpt-a",
+            "sourceType": "url",
+            "url": "https://fixture.invalid/a"
+          }
+        ]
+      }
+    ],
+    "persisted": [
+      {
+        "kind": "tool",
+        "at": "2034-08-01T00:00:00",
+        "name": "search_knowledge",
+        "displayName": "知识库检索",
+        "status": "done",
+        "result": "kb-a",
+        "toolCallId": "fixture-matchNormal",
+        "batchId": "task-0",
+        "callIndex": 0,
+        "startedAt": 2037974400000,
+        "endedAt": 2037974400000,
+        "durationMs": 0,
+        "durationSource": "tool",
+        "sources": [
+          {
+            "docId": "doc-a",
+            "docName": "notice-a",
+            "excerpt": "excerpt-a",
+            "sourceType": "url",
+            "url": "https://fixture.invalid/a"
+          }
+        ]
+      }
+    ]
+  },
+  "matchStop": {
+    "sse": [
+      {
+        "kind": "tool",
+        "toolCallId": "fixture-matchStop",
+        "name": "search_knowledge",
+        "displayName": "知识库检索",
+        "status": "pending",
+        "at": "2034-08-01T00:00:00",
+        "callIndex": 0
+      },
+      {
+        "kind": "tool",
+        "toolCallId": "fixture-matchStop",
+        "name": "search_knowledge",
+        "displayName": "知识库检索",
+        "status": "running",
+        "at": "2034-08-01T00:00:00",
+        "batchId": "task-0",
+        "callIndex": 0
+      },
+      {
+        "kind": "tool",
+        "toolCallId": "fixture-matchStop",
+        "name": "search_knowledge",
+        "displayName": "知识库检索",
+        "status": "done",
+        "result": "kb-a",
+        "ok": true,
+        "at": "2034-08-01T00:00:00",
+        "batchId": "task-0",
+        "callIndex": 0,
+        "startedAt": 2037974400000,
+        "endedAt": 2037974400000,
+        "durationMs": 0,
+        "durationSource": "tool",
+        "sources": [
+          {
+            "docId": "doc-a",
+            "docName": "notice-a",
+            "excerpt": "excerpt-a",
+            "sourceType": "url",
+            "url": "https://fixture.invalid/a"
+          }
+        ]
+      }
+    ],
+    "persisted": [
+      {
+        "kind": "tool",
+        "at": "2034-08-01T00:00:00",
+        "name": "search_knowledge",
+        "displayName": "知识库检索",
+        "status": "done",
+        "result": "kb-a",
+        "toolCallId": "fixture-matchStop",
+        "batchId": "task-0",
+        "callIndex": 0,
+        "startedAt": 2037974400000,
+        "endedAt": 2037974400000,
+        "durationMs": 0,
+        "durationSource": "tool",
+        "sources": [
+          {
+            "docId": "doc-a",
+            "docName": "notice-a",
+            "excerpt": "excerpt-a",
+            "sourceType": "url",
+            "url": "https://fixture.invalid/a"
+          }
+        ]
+      }
+    ]
+  },
+  "switchNormal": {
+    "sse": [
+      {
+        "kind": "tool",
+        "toolCallId": "fixture-switchNormal",
+        "name": "search_exam_papers",
+        "displayName": "search_exam_papers",
+        "status": "pending",
+        "at": "2034-08-01T00:00:00",
+        "callIndex": 0
+      },
+      {
+        "kind": "tool",
+        "toolCallId": "fixture-switchNormal",
+        "name": "search_exam_papers",
+        "displayName": "search_exam_papers",
+        "status": "interrupted",
+        "ok": false,
+        "at": "2034-08-01T00:00:00",
+        "callIndex": 0
+      }
+    ],
+    "persisted": [
+      {
+        "kind": "tool",
+        "at": "2034-08-01T00:00:00",
+        "name": "search_exam_papers",
+        "displayName": "search_exam_papers",
+        "status": "interrupted",
+        "toolCallId": "fixture-switchNormal",
+        "callIndex": 0
+      }
+    ]
+  },
+  "switchStop": {
+    "sse": [
+      {
+        "kind": "tool",
+        "toolCallId": "fixture-switchStop",
+        "name": "search_exam_papers",
+        "displayName": "search_exam_papers",
+        "status": "pending",
+        "at": "2034-08-01T00:00:00",
+        "callIndex": 0
+      },
+      {
+        "kind": "tool",
+        "toolCallId": "fixture-switchStop",
+        "name": "search_exam_papers",
+        "displayName": "search_exam_papers",
+        "status": "interrupted",
+        "ok": false,
+        "at": "2034-08-01T00:00:00",
+        "callIndex": 0
+      }
+    ],
+    "persisted": [
+      {
+        "kind": "tool",
+        "at": "2034-08-01T00:00:00",
+        "name": "search_exam_papers",
+        "displayName": "search_exam_papers",
+        "status": "interrupted",
+        "toolCallId": "fixture-switchStop",
+        "callIndex": 0
+      }
+    ]
+  },
+  "reusePaper": {
+    "sse": [
+      {
+        "kind": "tool",
+        "toolCallId": "fixture-reusePaper",
+        "name": "search_knowledge",
+        "displayName": "知识库检索",
+        "status": "pending",
+        "at": "2034-08-01T00:00:00",
+        "callIndex": 0
+      },
+      {
+        "kind": "tool",
+        "toolCallId": "fixture-reusePaper",
+        "name": "search_knowledge",
+        "displayName": "知识库检索",
+        "status": "running",
+        "at": "2034-08-01T00:00:00",
+        "batchId": "task-0",
+        "callIndex": 0
+      },
+      {
+        "kind": "tool",
+        "toolCallId": "fixture-reusePaper",
+        "name": "search_knowledge",
+        "displayName": "知识库检索",
+        "status": "done",
+        "result": "kb-a",
+        "ok": true,
+        "at": "2034-08-01T00:00:00",
+        "batchId": "task-0",
+        "callIndex": 0,
+        "startedAt": 2037974400000,
+        "endedAt": 2037974400000,
+        "durationMs": 0,
+        "durationSource": "tool",
+        "sources": [
+          {
+            "docId": "doc-a",
+            "docName": "notice-a",
+            "excerpt": "excerpt-a",
+            "sourceType": "url",
+            "url": "https://fixture.invalid/a"
+          }
+        ]
+      },
+      {
+        "kind": "tool",
+        "toolCallId": "fixture-reusePaper",
+        "name": "search_exam_papers",
+        "displayName": "search_exam_papers",
+        "status": "pending",
+        "at": "2034-08-01T00:00:00",
+        "callIndex": 0
+      },
+      {
+        "kind": "tool",
+        "toolCallId": "fixture-reusePaper",
+        "name": "search_exam_papers",
+        "displayName": "search_exam_papers",
+        "status": "interrupted",
+        "ok": false,
+        "at": "2034-08-01T00:00:00",
+        "callIndex": 0
+      }
+    ],
+    "persisted": [
+      {
+        "kind": "tool",
+        "at": "2034-08-01T00:00:00",
+        "name": "search_knowledge",
+        "displayName": "知识库检索",
+        "status": "done",
+        "result": "kb-a",
+        "toolCallId": "fixture-reusePaper",
+        "batchId": "task-0",
+        "callIndex": 0,
+        "startedAt": 2037974400000,
+        "endedAt": 2037974400000,
+        "durationMs": 0,
+        "durationSource": "tool",
+        "sources": [
+          {
+            "docId": "doc-a",
+            "docName": "notice-a",
+            "excerpt": "excerpt-a",
+            "sourceType": "url",
+            "url": "https://fixture.invalid/a"
+          }
+        ]
+      },
+      {
+        "kind": "tool",
+        "at": "2034-08-01T00:00:00",
+        "name": "search_exam_papers",
+        "displayName": "search_exam_papers",
+        "status": "interrupted",
+        "toolCallId": "fixture-reusePaper",
+        "callIndex": 0
+      }
+    ]
+  },
+  "reuseKnowledge": {
+    "sse": [
+      {
+        "kind": "tool",
+        "toolCallId": "fixture-reuseKnowledge",
+        "name": "search_knowledge",
+        "displayName": "知识库检索",
+        "status": "pending",
+        "at": "2034-08-01T00:00:00",
+        "callIndex": 0
+      },
+      {
+        "kind": "tool",
+        "toolCallId": "fixture-reuseKnowledge",
+        "name": "search_knowledge",
+        "displayName": "知识库检索",
+        "status": "running",
+        "at": "2034-08-01T00:00:00",
+        "batchId": "task-0",
+        "callIndex": 0
+      },
+      {
+        "kind": "tool",
+        "toolCallId": "fixture-reuseKnowledge",
+        "name": "search_knowledge",
+        "displayName": "知识库检索",
+        "status": "done",
+        "result": "kb-a",
+        "ok": true,
+        "at": "2034-08-01T00:00:00",
+        "batchId": "task-0",
+        "callIndex": 0,
+        "startedAt": 2037974400000,
+        "endedAt": 2037974400000,
+        "durationMs": 0,
+        "durationSource": "tool",
+        "sources": [
+          {
+            "docId": "doc-a",
+            "docName": "notice-a",
+            "excerpt": "excerpt-a",
+            "sourceType": "url",
+            "url": "https://fixture.invalid/a"
+          }
+        ]
+      },
+      {
+        "kind": "tool",
+        "toolCallId": "fixture-reuseKnowledge",
+        "name": "search_knowledge",
+        "displayName": "知识库检索",
+        "status": "pending",
+        "at": "2034-08-01T00:00:00",
+        "callIndex": 0
+      },
+      {
+        "kind": "tool",
+        "toolCallId": "fixture-reuseKnowledge",
+        "name": "search_knowledge",
+        "displayName": "知识库检索",
+        "status": "interrupted",
+        "ok": false,
+        "at": "2034-08-01T00:00:00",
+        "callIndex": 0
+      }
+    ],
+    "persisted": [
+      {
+        "kind": "tool",
+        "at": "2034-08-01T00:00:00",
+        "name": "search_knowledge",
+        "displayName": "知识库检索",
+        "status": "done",
+        "result": "kb-a",
+        "toolCallId": "fixture-reuseKnowledge",
+        "batchId": "task-0",
+        "callIndex": 0,
+        "startedAt": 2037974400000,
+        "endedAt": 2037974400000,
+        "durationMs": 0,
+        "durationSource": "tool",
+        "sources": [
+          {
+            "docId": "doc-a",
+            "docName": "notice-a",
+            "excerpt": "excerpt-a",
+            "sourceType": "url",
+            "url": "https://fixture.invalid/a"
+          }
+        ]
+      },
+      {
+        "kind": "tool",
+        "at": "2034-08-01T00:00:00",
+        "name": "search_knowledge",
+        "displayName": "知识库检索",
+        "status": "interrupted",
+        "toolCallId": "fixture-reuseKnowledge",
+        "callIndex": 0
+      }
+    ]
+  }
+}
